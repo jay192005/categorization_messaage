@@ -1,0 +1,38 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Environment
+.env
+
+# Node
+node_modules/
+package-lock.json
+
+# WhatsApp session data
+.wwebjs_auth/
+.wwebjs_cache/
+
+# Downloaded images (runtime generated)
+images/
+
+# Python virtual environments & cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Node & WhatsApp login session
+node_modules/
+.wwebjs_auth/
+.wwebjs_cache/
+
+# Secrets
+.env
+
+# Large model weights (>100 MB GitHub limit)
+*.pt
+*.onnx
+*.bin
