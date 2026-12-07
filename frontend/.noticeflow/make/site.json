@@ -1,0 +1,14 @@
+{
+  "title": "NoticeFlow",
+  "description": "A smart notice hub for college students and admins that organizes WhatsApp updates by category, highlights urgent news, and enables review of uncertain messages before publishing.",
+  "icons": {
+    "icon": ""
+  },
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}

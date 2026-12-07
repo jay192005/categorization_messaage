@@ -1,0 +1,26 @@
+# Applies when build context is repo root
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+.env
+*.log
+uploads/
+model_cache/
+# Keep text_message_model/ including fastembed_cache — the 63 MB ONNX model
+# is baked into the image so there is no cold-start download delay.
+# To rebuild without baking in the cache, comment out the COPY line in
+# backend/Dockerfile and let it download to the model_cache volume instead.
+# Frontend / bot dirs not needed in backend image
+frontend/
+NoticeFlow Dashboard/
+whatsapp-bot/
+node_modules/
+.wwebjs_auth/
+.wwebjs_cache/
+.git/
+layoutmv3/
+*.zip
+_smoke_test.py

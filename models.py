@@ -1,61 +1,173 @@
 """
 models.py
 ---------
-SQLAlchemy ORM — mirrors the notices table exactly.
+SQLAlchemy ORM — mirrors the LIVE 4-table production schema exactly.
+(No migrations: the live MySQL tables already exist; create_all is a
+no-op for existing tables and only bootstraps fresh installs.)
 """
 
 from datetime import datetime
+
 from sqlalchemy import (
-    Column, Integer, String, Text, Float,
-    DateTime, Boolean, BigInteger, JSON
+    BigInteger, Boolean, Column, DateTime, ForeignKey, Index,
+    Integer, String, Text,
 )
-from sqlalchemy.dialects.mysql import LONGTEXT, ENUM as MySQLEnum, DECIMAL
+from sqlalchemy.dialects.mysql import (
+    DECIMAL, ENUM as MySQLEnum, INTEGER, JSON, TIMESTAMP, VARCHAR,
+)
+from sqlalchemy.orm import relationship
+
 from database import Base
 
+VALID_MESSAGE_TYPES = (
+    "TEXT", "IMAGE", "DOCUMENT", "VIDEO", "AUDIO", "POLL", "MIXED", "OTHER",
+)
+VALID_MODEL_USED = (
+    "SEMANTIC_TEXT", "OCR_PIPELINE", "HYBRID", "BYPASSED",
+    "SVM_TEXT", "VISION_LAYOUTLM", "OCR_FALLBACK",   # legacy values still valid
+)
 
+
+# ---------------------------------------------------------------------------
+# 1. Category  (static lookup — 6 ML labels, seeded in live DB)
+# ---------------------------------------------------------------------------
+class Category(Base):
+    __tablename__ = "categories"
+
+    id          = Column(INTEGER(unsigned=True), primary_key=True, autoincrement=True)
+    name        = Column(VARCHAR(50),  nullable=False, unique=True)
+    description = Column(VARCHAR(255), nullable=False)
+    is_active   = Column(Boolean,      nullable=False, default=True)
+    created_at  = Column(TIMESTAMP,    nullable=False, default=datetime.utcnow)
+
+    notice_links = relationship("NoticeCategory", back_populates="category")
+
+    def __repr__(self):
+        return f"<Category id={self.id} name={self.name}>"
+
+
+# ---------------------------------------------------------------------------
+# 2. Notice  (core multi-modal ingestion, routing, edit/review state)
+# ---------------------------------------------------------------------------
 class Notice(Base):
     __tablename__ = "notices"
 
-    id                   = Column(Integer, primary_key=True, autoincrement=True, index=True)
+    id = Column(INTEGER(unsigned=True), primary_key=True, autoincrement=True)
 
-    # Identity
-    whatsapp_message_id  = Column(String(255), unique=True, nullable=False, index=True)
-    sender               = Column(String(255), nullable=False)
+    # WhatsApp metadata
+    whatsapp_message_id = Column(VARCHAR(255),  nullable=False, unique=True)
+    source_group_id     = Column(VARCHAR(128),  nullable=True)   # exact WA group JID
+    source_group        = Column(VARCHAR(255),  nullable=True)   # human-readable name
+    sender_name         = Column(VARCHAR(255),  nullable=False)
+    whatsapp_timestamp  = Column(BigInteger,    nullable=False)
+    received_at         = Column(DateTime,      nullable=False)
 
-    # Timestamps
-    whatsapp_timestamp   = Column(BigInteger, nullable=False)
-    received_at          = Column(DateTime,   nullable=False)
+    # Multi-modal content
+    message_type    = Column(MySQLEnum(*VALID_MESSAGE_TYPES), nullable=False, default="TEXT")
+    raw_text        = Column(Text,         nullable=True)
+    quoted_text     = Column(Text,         nullable=True)   # parent message text when replying
+    extracted_text  = Column(Text,         nullable=True)
+    media_filename  = Column(VARCHAR(255), nullable=True)   # original attachment name
+    media_mime_type = Column(VARCHAR(100), nullable=True)
+    media_size_bytes = Column(INTEGER(unsigned=True), nullable=True)
+    media_path      = Column(VARCHAR(512), nullable=True)   # relative disk path, never Base64
 
-    # Message content
-    raw_text             = Column(Text,     nullable=True)   # original WhatsApp caption
-    ocr_text             = Column(Text,     nullable=True)   # Tesseract output from image
-    has_image            = Column(Boolean,  default=False)
-    image_reference      = Column(LONGTEXT, nullable=True)   # Base64 of the image (4GB cap)
-
-    # AI routing output
-    confidence_score     = Column(DECIMAL(5, 2), nullable=False)
-    routing_action       = Column(
-                               MySQLEnum('AUTO_PUBLISH', 'AUTO_PUBLISH_DUAL', 'SEND_TO_ADMIN_QUEUE'),
-                               nullable=False
-                           )
-    categories           = Column(JSON, nullable=False)      # e.g. ["PLACEMENT"] or ["PLACEMENT","INTERNSHIP"]
-    routing_reason       = Column(Text,        nullable=True)
+    # AI router output
+    model_used = Column(MySQLEnum(*VALID_MODEL_USED), nullable=False, default="SEMANTIC_TEXT")
+    top_confidence      = Column(DECIMAL(5, 2), nullable=False, default=0.0)
+    routing_action      = Column(
+        MySQLEnum("AUTO_PUBLISH", "AUTO_PUBLISH_DUAL", "SEND_TO_ADMIN_QUEUE"),
+        nullable=False,
+    )
+    model_probabilities = Column(JSON,         nullable=True)  # NULL when BYPASSED
+    routing_reason      = Column(VARCHAR(500), nullable=True)
 
     # Dashboard state
-    status               = Column(
-                               MySQLEnum('PUBLISHED', 'PENDING_REVIEW', 'REJECTED'),
-                               default='PENDING_REVIEW',
-                               nullable=False,
-                               index=True
-                           )
+    status      = Column(MySQLEnum("PUBLISHED", "PENDING_REVIEW", "REJECTED", "ARCHIVED"),
+                         nullable=False, default="PENDING_REVIEW")
+    is_edited   = Column(Boolean,   nullable=False, default=False)
+    edited_at   = Column(DateTime,  nullable=True)
+    reviewed_by = Column(VARCHAR(100), nullable=True)
+    reviewed_at = Column(DateTime,     nullable=True)
 
     # Audit
-    created_at           = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at           = Column(DateTime, default=datetime.utcnow,
-                                  onupdate=datetime.utcnow, nullable=False)
+    created_at = Column(TIMESTAMP, nullable=False, default=datetime.utcnow)
+    updated_at = Column(TIMESTAMP, nullable=False, default=datetime.utcnow,
+                        onupdate=datetime.utcnow)
+
+    category_links = relationship(
+        "NoticeCategory", back_populates="notice",
+        cascade="all, delete-orphan", lazy="selectin",
+    )
+
+    __table_args__ = (
+        Index("idx_dashboard_feed",     "status",         "received_at"),
+        Index("idx_routing_queue",      "routing_action", "status"),
+        Index("idx_whatsapp_timestamp", "whatsapp_timestamp"),
+        Index("idx_message_type",       "message_type"),
+        Index("idx_source_group",       "source_group_id"),
+    )
 
     def __repr__(self):
-        return (
-            f"<Notice id={self.id} action={self.routing_action} "
-            f"categories={self.categories} status={self.status}>"
-        )
+        return (f"<Notice id={self.id} type={self.message_type} "
+                f"model={self.model_used} status={self.status}>")
+
+
+# ---------------------------------------------------------------------------
+# 3. NoticeCategory  (junction — dual-routing + active learning)
+# ---------------------------------------------------------------------------
+class NoticeCategory(Base):
+    __tablename__ = "notice_categories"
+
+    notice_id        = Column(INTEGER(unsigned=True),
+                              ForeignKey("notices.id",    ondelete="CASCADE"),
+                              primary_key=True)
+    category_id      = Column(INTEGER(unsigned=True),
+                              ForeignKey("categories.id", ondelete="RESTRICT"),
+                              primary_key=True)
+    confidence_score = Column(DECIMAL(5, 2), nullable=False, default=0.0)
+    is_primary       = Column(Boolean,       nullable=False, default=False)
+    assigned_by      = Column(MySQLEnum("AI_MODEL", "ADMIN"),
+                              nullable=False, default="AI_MODEL")
+    assigned_at      = Column(TIMESTAMP, nullable=False,
+                              default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    notice   = relationship("Notice",   back_populates="category_links")
+    # selectin: async SQLAlchemy cannot lazy-load — category must load eagerly
+    category = relationship("Category", back_populates="notice_links", lazy="selectin")
+
+    __table_args__ = (
+        Index("idx_category_lookup",  "category_id", "notice_id"),
+        Index("idx_active_learning",  "assigned_by", "assigned_at"),
+    )
+
+    def __repr__(self):
+        return (f"<NoticeCategory notice={self.notice_id} cat={self.category_id} "
+                f"by={self.assigned_by}>")
+
+
+# ---------------------------------------------------------------------------
+# 4. UserNoticeState  (per-user unseen badges & bookmarks)
+# ---------------------------------------------------------------------------
+class UserNoticeState(Base):
+    __tablename__ = "user_notice_states"
+
+    user_id       = Column(VARCHAR(100), nullable=False, primary_key=True)
+    notice_id     = Column(INTEGER(unsigned=True),
+                           ForeignKey("notices.id", ondelete="CASCADE"),
+                           primary_key=True)
+    is_read       = Column(Boolean,  nullable=False, default=False)
+    read_at       = Column(DateTime, nullable=True)
+    is_bookmarked = Column(Boolean,  nullable=False, default=False)
+    updated_at    = Column(TIMESTAMP, nullable=False,
+                           default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    notice = relationship("Notice")
+
+    __table_args__ = (
+        Index("idx_user_bookmarks", "user_id", "is_bookmarked"),
+        Index("idx_user_read",      "user_id", "is_read"),
+    )
+
+    def __repr__(self):
+        return f"<UserNoticeState user={self.user_id} notice={self.notice_id} read={self.is_read}>"

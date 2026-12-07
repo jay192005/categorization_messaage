@@ -1,38 +1,50 @@
-# Python
+# ── Secrets ───────────────────────────────────────────────────────────────────
+.env
+
+# ── Python ────────────────────────────────────────────────────────────────────
 .venv/
 __pycache__/
+**/__pycache__/
 *.pyc
 *.pyo
+*.pyd
+*.egg-info/
 
-# Environment
-.env
-
-# Node
+# ── Node ──────────────────────────────────────────────────────────────────────
 node_modules/
-package-lock.json
+**/node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
 
-# WhatsApp session data
+# ── Frontend build output ─────────────────────────────────────────────────────
+frontend/dist/
+"NoticeFlow Dashboard/dist/"
+
+# ── WhatsApp session & browser cache (runtime generated) ─────────────────────
 .wwebjs_auth/
 .wwebjs_cache/
 
-# Downloaded images (runtime generated)
-images/
+# ── Runtime media upload directory ───────────────────────────────────────────
+uploads/
 
-# Python virtual environments & cache
-.venv/
-venv/
-__pycache__/
-*.pyc
-
-# Node & WhatsApp login session
-node_modules/
-.wwebjs_auth/
-.wwebjs_cache/
-
-# Secrets
-.env
-
-# Large model weights (>100 MB GitHub limit)
+# ── ML model weights & caches (too large for git) ────────────────────────────
 *.pt
 *.onnx
 *.bin
+model_cache/
+fastembed_cache/
+**/fastembed_cache/
+.cache/
+**/.cache/
+models--*/
+text_message_model/fastembed_cache/
+
+# ── Misc OS / editor artifacts ───────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/

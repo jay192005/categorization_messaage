@@ -1,20 +1,26 @@
-# Web Server & API Framework
+# ── Web Server ────────────────────────────────────────────
 fastapi==0.115.0
 uvicorn==0.31.0
 pydantic==2.9.2
 
-# Image Processing & OCR
+# ── Image Processing & OCR ────────────────────────────────
 pytesseract==0.3.13
 Pillow==10.4.0
 
-# Machine Learning & Deep Learning Inference
-onnxruntime-gpu==1.19.2
+# ── ML Inference ──────────────────────────────────────────
+torch
+transformers
 scikit-learn==1.5.2
 numpy==1.26.4
 pandas==2.2.3
 
-# ── Phase 2: Database Layer ──────────────────────────────
+# ── Database ──────────────────────────────────────────────
 SQLAlchemy==2.0.36
-aiomysql==0.2.0          # Async MySQL driver (required by SQLAlchemy async)
-PyMySQL==1.1.1           # Sync fallback / MySQL CLI tools
-python-dotenv==1.0.1     # Loads .env into os.getenv()
+aiomysql==0.2.0
+PyMySQL==1.1.1
+python-dotenv==1.0.1
+
+# ── LayoutLMv3 fine-tuning only (offline, not needed at runtime) ──
+# datasets
+# accelerate
+# evaluate

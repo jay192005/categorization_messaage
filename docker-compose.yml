@@ -1,0 +1,136 @@
+# =============================================================================
+# NoticeFlow — Docker Compose (CPU-only Linux deployment)
+# =============================================================================
+# Services: mysql → backend → whatsapp-bot  +  frontend (independent)
+#
+# Quick start:
+#   cp .env.example .env   # fill in DB_PASSWORD and optional tokens
+#   docker compose up -d --build
+#   docker compose logs -f whatsapp-bot   # scan QR code on first run
+# =============================================================================
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+networks:
+  noticeflow_net:
+    driver: bridge
+
+volumes:
+  mysql_data:
+  uploads_data:
+  model_cache:
+  wwebjs_auth:
+
+services:
+
+  # ── MySQL 8.0 ──────────────────────────────────────────────────────────────
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    networks: [noticeflow_net]
+    logging: *default-logging
+    mem_limit: 1g
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set in .env}
+      MYSQL_DATABASE:      ${DB_NAME:-whatsapp_notices}
+      # Force utf8mb4 at the server level
+      MYSQL_ROOT_HOST:     "%"
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_0900_ai_ci
+      --default-authentication-plugin=mysql_native_password
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      # Bind only to loopback — not exposed to the internet
+      - "127.0.0.1:3306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1",
+             "-u", "root", "--password=${DB_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── FastAPI backend ────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: .              # repo root — COPY needs access to root-level .py files
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    networks: [noticeflow_net]
+    logging: *default-logging
+    mem_limit: 2500m
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DB_HOST:         mysql
+      DB_PORT:         3306
+      DB_USER:         root
+      DB_PASSWORD:     ${DB_PASSWORD}
+      DB_NAME:         ${DB_NAME:-whatsapp_notices}
+      UPLOAD_DIR:      /app/uploads
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost}
+      BOT_TOKEN:       ${BOT_TOKEN:-}
+      ADMIN_KEY:       ${ADMIN_KEY:-}
+      FASTEMBED_CACHE_PATH: /app/model_cache/fastembed
+    volumes:
+      - uploads_data:/app/uploads
+      - model_cache:/app/model_cache
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:8000/api/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 90s   # wait for model load
+
+  # ── WhatsApp bot ───────────────────────────────────────────────────────────
+  whatsapp-bot:
+    build:
+      context: whatsapp-bot
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks: [noticeflow_net]
+    logging: *default-logging
+    mem_limit: 1500m
+    init: true              # dumb-init handles PID 1 signal forwarding
+    shm_size: "1gb"         # Chromium shared memory requirement
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      FASTAPI_URL:          http://backend:8000
+      BOT_TOKEN:            ${BOT_TOKEN:-}
+      ALLOWED_GROUP_IDS:    ${ALLOWED_GROUP_IDS:-}
+      MAX_MEDIA_MB:         ${MAX_MEDIA_MB:-20}
+      MAX_VIDEO_MB:         ${MAX_VIDEO_MB:-10}
+      MAX_AUDIO_MB:         ${MAX_AUDIO_MB:-10}
+      LOG_GROUP_IDS:        ${LOG_GROUP_IDS:-false}
+      PUPPETEER_EXECUTABLE_PATH: /usr/bin/chromium
+      NODE_ENV:             production
+    volumes:
+      # Persist WhatsApp session so QR only needs scanning once
+      - wwebjs_auth:/app/.wwebjs_auth
+
+  # ── Nginx + React frontend ─────────────────────────────────────────────────
+  frontend:
+    build:
+      context: frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks: [noticeflow_net]
+    logging: *default-logging
+    mem_limit: 256m
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-80}:80"

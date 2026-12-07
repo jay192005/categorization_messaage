@@ -21,12 +21,12 @@ const crypto = require('crypto');
 const fs     = require('fs');
 const path   = require('path');
 
-const WA_CDN_BASE  = 'https://mmg.whatsapp.net';
-const IMAGES_DIR   = path.join(__dirname, 'images');
+const WA_CDN_BASE    = 'https://mmg.whatsapp.net';
+const DEFAULT_OUT_DIR = path.join(__dirname, 'uploads');
 
-// Ensure images directory exists
-if (!fs.existsSync(IMAGES_DIR)) {
-    fs.mkdirSync(IMAGES_DIR, { recursive: true });
+// Ensure default output directory exists
+if (!fs.existsSync(DEFAULT_OUT_DIR)) {
+    fs.mkdirSync(DEFAULT_OUT_DIR, { recursive: true });
 }
 
 // HKDF info strings per media type (WhatsApp spec)
@@ -40,11 +40,12 @@ const MEDIA_TYPE_INFO = {
 
 // Mimetype → file extension
 const MIME_EXT = {
-    'image/jpeg': 'jpg',
-    'image/jpg':  'jpg',
-    'image/png':  'png',
-    'image/webp': 'webp',
-    'image/gif':  'gif',
+    'image/jpeg':     'jpg',
+    'image/jpg':      'jpg',
+    'image/png':      'png',
+    'image/webp':     'webp',
+    'image/gif':      'gif',
+    'application/pdf': 'pdf',
 };
 
 /**
@@ -117,6 +118,7 @@ function fetchBuffer(url, maxRedirects = 5) {
  */
 async function decryptWhatsAppMedia(info) {
     const { directPath, mediaKey, mimetype, mediaType, messageId } = info;
+    const outputDir = info.outputDir || DEFAULT_OUT_DIR;
 
     if (!directPath) throw new Error('directPath missing');
     if (!mediaKey)   throw new Error('mediaKey missing');
@@ -141,10 +143,11 @@ async function decryptWhatsAppMedia(info) {
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     console.log(`  [Decrypt] Decrypted ${decrypted.length} bytes`);
 
-    // 5. Save to images/ folder on disk
-    const ext       = MIME_EXT[mimetype] || 'jpg';
+    // 5. Save to output dir
+    const ext       = MIME_EXT[mimetype] || 'bin';
     const safeName  = (messageId || Date.now().toString()).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const filePath  = path.join(IMAGES_DIR, `${safeName}.${ext}`);
+    const filePath  = path.join(outputDir, `${safeName}.${ext}`);
+    fs.mkdirSync(outputDir, { recursive: true });
     fs.writeFileSync(filePath, decrypted);
     console.log(`  [Decrypt] Saved to: ${filePath}`);
 
