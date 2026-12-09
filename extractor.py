@@ -4,18 +4,19 @@ extractor.py  —  CPU-only text extraction layer
 Extracts readable text from every media type the router handles.
 No PyTorch, no CUDA, no GPU.
 
-Bounded extraction caps (rule R6):
-  - PDFs:          pages 1-3 (digital); pages 1-2 at 150 DPI (scanned)
-  - Images:        full page, standard RapidOCR defaults
-  - .txt/.md/.json read first 8 KB (UTF-8 with latin-1 fallback)
-  - .zip/.tar.gz:  inspect max 30 filenames (never extract to disk)
-  - .xlsx:         up to 4000 chars per sheet, stop early
-  - .docx:         pure stdlib XML strip (no lxml)
-  - .pptx:         title + first body paragraph per slide (up to 20 slides)
-  - .csv:          first 100 rows, 4 columns max
-  - Code files:    never feed syntax to classifier
+Extraction rules:
+  Digital PDF          → PyMuPDF pages 1-3 only
+  Scanned PDF          → if digital < 15 chars, OCR pages 1-2 at 150 DPI
+                         if OCR < 10 chars and no caption → BYPASSED
+  Image as Document    → detected via image/* MIME → RapidOCR pipeline
+  Office (.docx/pptx/xlsx/csv) → python-docx / python-pptx / openpyxl / csv
+  Plain text/JSON/MD   → first 8 KB
+  Code files           → NEVER extract syntax, return empty
+  ZIP/TAR.GZ           → up to 30 filenames (namelist), never extract to disk
+  RAR/7z               → caption + archive filename only (no extraction)
+  Password/Corrupted   → catch error, classify caption if exists, else BYPASSED
 
-All extraction functions return {"extracted_text": str, "engine": str, "readable": bool}
+Returns: {"extracted_text": str, "engine": str, "readable": bool}
 "readable" = extracted_text has at least 10 non-whitespace characters.
 """
 
@@ -92,7 +93,7 @@ def _readable(text: str, threshold: int = 10) -> bool:
 # Image  (RapidOCR, RGBA-safe)
 # ---------------------------------------------------------------------------
 def _ocr_pil(img: Image.Image) -> str:
-    """Run RapidOCR on a PIL Image (RGB). Returns joined text."""
+    """Run RapidOCR on a PIL Image. Returns joined text."""
     if img.mode not in ("RGB", "L"):
         bg = Image.new("RGB", img.size, (255, 255, 255))
         rgba = img.convert("RGBA")
@@ -106,13 +107,19 @@ def _ocr_pil(img: Image.Image) -> str:
 
 
 def extract_image_text(path: str) -> str:
+    """RapidOCR on any image file (jpg/png/webp/etc.)."""
     return deglue_ocr_text(_ocr_pil(Image.open(path)))
 
 
 # ---------------------------------------------------------------------------
-# PDF  (PyMuPDF text layer → scanned fallback at 150 DPI)
+# PDF  (PyMuPDF digital text layer → scanned OCR fallback)
+#
+# Digital PDF  → PyMuPDF reads pages 1-3 only
+# Scanned PDF  → digital layer < 15 chars → render pages 1-2 at 150 DPI + OCR
+#                OCR result < 10 chars    → return empty (router sends to Admin Queue)
 # ---------------------------------------------------------------------------
-_PDF_SCANNED_THRESHOLD = 15   # chars from digital layer → try OCR below this
+_PDF_SCANNED_THRESHOLD = 15   # min chars from digital layer before trying OCR
+_PDF_OCR_THRESHOLD     = 10   # min chars from OCR to be considered readable
 _PDF_MAX_DIGITAL_PAGES = 3
 _PDF_MAX_SCANNED_PAGES = 2
 _PDF_SCANNED_DPI       = 150  # low DPI is enough for column classification
@@ -134,7 +141,7 @@ def extract_pdf_text(path: str) -> str:
         text = re.sub(r"\s+", " ", text).strip()
 
         if _readable(text, _PDF_SCANNED_THRESHOLD):
-            return text
+            return text  # → DOCUMENT / SEMANTIC_TEXT
 
         # 2. Scanned PDF — render at 150 DPI and OCR (pages 1–2)
         scale  = _PDF_SCANNED_DPI / 72.0
@@ -147,13 +154,20 @@ def extract_pdf_text(path: str) -> str:
             if ocr_text:
                 parts.append(ocr_text)
 
-        return deglue_ocr_text(re.sub(r"\s+", " ", " ".join(parts)).strip())
+        ocr_result = deglue_ocr_text(re.sub(r"\s+", " ", " ".join(parts)).strip())
+
+        # If OCR returns < 10 chars, return empty → router will BYPASS to Admin Queue
+        if not _readable(ocr_result, _PDF_OCR_THRESHOLD):
+            return ""   # → BYPASSED / PENDING_REVIEW (no caption case)
+
+        return ocr_result  # → DOCUMENT or MIXED / OCR_PIPELINE or HYBRID
     finally:
         doc.close()
 
 
 # ---------------------------------------------------------------------------
-# DOCX  (pure stdlib zip+XML — no lxml, no python-docx needed)
+# DOCX  (pure stdlib zip+XML — no lxml needed)
+# → DOCUMENT or MIXED / SEMANTIC_TEXT
 # ---------------------------------------------------------------------------
 _XML_TAG = re.compile(r"<[^>]+>")
 
@@ -170,6 +184,7 @@ def extract_docx_text(path: str) -> str:
 
 # ---------------------------------------------------------------------------
 # XLSX  (openpyxl, capped to 4000 chars)
+# → DOCUMENT or MIXED / SEMANTIC_TEXT
 # ---------------------------------------------------------------------------
 _XLSX_CHAR_CAP = 4000
 
@@ -177,7 +192,7 @@ _XLSX_CHAR_CAP = 4000
 def extract_xlsx_text(path: str) -> str:
     try:
         from openpyxl import load_workbook
-        wb   = load_workbook(path, read_only=True, data_only=True)
+        wb    = load_workbook(path, read_only=True, data_only=True)
         parts: list[str] = []
         total = 0
         for ws in wb.worksheets:
@@ -200,6 +215,7 @@ def extract_xlsx_text(path: str) -> str:
 
 # ---------------------------------------------------------------------------
 # PPTX  (python-pptx; title + first body paragraph per slide, max 20 slides)
+# → DOCUMENT or MIXED / SEMANTIC_TEXT
 # ---------------------------------------------------------------------------
 _PPTX_MAX_SLIDES = 20
 
@@ -226,6 +242,7 @@ def extract_pptx_text(path: str) -> str:
 
 # ---------------------------------------------------------------------------
 # CSV  (stdlib, first 100 rows × 4 cols)
+# → DOCUMENT or MIXED / SEMANTIC_TEXT
 # ---------------------------------------------------------------------------
 _CSV_MAX_ROWS = 100
 _CSV_MAX_COLS = 4
@@ -249,6 +266,7 @@ def extract_csv_text(path: str) -> str:
 
 # ---------------------------------------------------------------------------
 # Plain text / Markdown / JSON  (first 8 KB, UTF-8 with fallback)
+# → DOCUMENT or MIXED / SEMANTIC_TEXT
 # ---------------------------------------------------------------------------
 _TEXT_READ_BYTES = 8 * 1024
 
@@ -258,7 +276,7 @@ def extract_text_file(path: str) -> str:
         try:
             with open(path, encoding=enc, errors="replace") as f:
                 raw = f.read(_TEXT_READ_BYTES)
-            # strip JSON structure noise — keep string values
+            # Strip JSON structure noise — keep string values only
             raw = re.sub(r'[{}\[\]"\\:,]', " ", raw)
             return re.sub(r"\s+", " ", raw).strip()
         except Exception:
@@ -267,7 +285,9 @@ def extract_text_file(path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# ZIP  (safe namelist only, max 30 entries — never extract)
+# ZIP  (safe namelist only, max 30 entries — NEVER extract to disk)
+# Prevents zip bombs and malware execution.
+# → DOCUMENT or MIXED / SEMANTIC_TEXT or BYPASSED
 # ---------------------------------------------------------------------------
 _ZIP_MAX_NAMES = 30
 
@@ -282,7 +302,8 @@ def extract_zip_clues(path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# TAR / TAR.GZ  (safe namelist only, max 30 entries — never extract)
+# TAR / TAR.GZ  (safe namelist only, max 30 entries — NEVER extract to disk)
+# → DOCUMENT or MIXED / SEMANTIC_TEXT or BYPASSED
 # ---------------------------------------------------------------------------
 def extract_tar_clues(path: str) -> str:
     try:
@@ -294,11 +315,23 @@ def extract_tar_clues(path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# RAR / 7z  — no extraction at all (no rarfile/py7zr dependency required)
+# Uses caption + archive filename only.
+# Returns empty so router falls back to caption-only classification.
+# → DOCUMENT or MIXED / SEMANTIC_TEXT or BYPASSED
+# ---------------------------------------------------------------------------
+def extract_rar_7z_clues() -> str:
+    # Never attempt to open RAR/7z — just return empty.
+    # The router will use caption + filename as the classification context.
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # Extension sets
 # ---------------------------------------------------------------------------
 CODE_EXTS = frozenset([
     ".py", ".js", ".ts", ".java", ".c", ".cpp", ".h", ".hpp",
-    ".ipynb", ".json", ".xml", ".yml", ".yaml", ".html", ".htm",
+    ".ipynb", ".xml", ".yml", ".yaml", ".html", ".htm",
     ".css", ".sql", ".rb", ".go", ".rs", ".php", ".swift", ".kt",
     ".r", ".m", ".sh", ".bash", ".ps1",
 ])
@@ -306,6 +339,7 @@ CODE_EXTS = frozenset([
 IMAGE_EXTS = frozenset([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif"])
 
 TEXT_EXTS  = frozenset([".txt", ".md", ".markdown", ".log"])
+
 
 # ---------------------------------------------------------------------------
 # Master dispatch
@@ -315,9 +349,13 @@ _RESULT = Dict[str, object]
 
 def extract_media_text(path: str, mime: Optional[str] = None) -> _RESULT:
     """
+    Master dispatcher — maps file type to correct extractor.
+
     Returns {"extracted_text": str, "engine": str, "readable": bool}
 
-    Never raises — all exceptions are caught and reported as unreadable.
+    Never raises — all exceptions are caught.
+    Password-protected / corrupted files return readable=False so the router
+    can decide whether to classify caption-only or send to Admin Queue.
     """
     if not path or not os.path.exists(path):
         return {"extracted_text": "", "engine": "none", "readable": False}
@@ -325,57 +363,74 @@ def extract_media_text(path: str, mime: Optional[str] = None) -> _RESULT:
     ext  = os.path.splitext(path)[1].lower()
     mime = (mime or "").lower().split(";")[0].strip()
 
-    # Helper to build result
     def result(text: str, engine: str) -> _RESULT:
         return {"extracted_text": text, "engine": engine, "readable": _readable(text)}
 
     try:
-        # ── Image (regardless of WA-reported type, trust mime/ext) ────────
+        # ── Image (image/* MIME reroutes into OCR pipeline) ───────────────
+        # Covers images sent as Documents (HD flyers sent as .jpg/.png files)
         if ext in IMAGE_EXTS or mime.startswith("image/"):
             return result(extract_image_text(path), "rapidocr")
+            # → IMAGE or MIXED / OCR_PIPELINE or HYBRID
 
-        # ── PDF ──────────────────────────────────────────────────────────
+        # ── Digital or Scanned PDF ────────────────────────────────────────
+        # Digital  → PyMuPDF pages 1-3 → DOCUMENT or MIXED / SEMANTIC_TEXT
+        # Scanned  → OCR pages 1-2 at 150 DPI → DOCUMENT or MIXED / OCR_PIPELINE
+        # Unreadable scanned (< 10 chars) + no caption → BYPASSED
         if ext == ".pdf" or mime == "application/pdf":
             return result(extract_pdf_text(path), "pymupdf")
 
-        # ── DOCX ─────────────────────────────────────────────────────────
+        # ── DOCX → DOCUMENT or MIXED / SEMANTIC_TEXT ─────────────────────
         if ext == ".docx" or "wordprocessingml" in mime:
             return result(extract_docx_text(path), "docx-xml")
 
-        # ── XLSX ─────────────────────────────────────────────────────────
+        # ── XLSX → DOCUMENT or MIXED / SEMANTIC_TEXT ─────────────────────
         if ext == ".xlsx" or "spreadsheetml" in mime:
             return result(extract_xlsx_text(path), "openpyxl")
 
-        # ── PPTX ─────────────────────────────────────────────────────────
+        # ── PPTX → DOCUMENT or MIXED / SEMANTIC_TEXT ─────────────────────
         if ext == ".pptx" or "presentationml" in mime:
             return result(extract_pptx_text(path), "pptx")
 
-        # ── CSV ───────────────────────────────────────────────────────────
+        # ── CSV → DOCUMENT or MIXED / SEMANTIC_TEXT ──────────────────────
         if ext == ".csv" or mime == "text/csv":
             return result(extract_csv_text(path), "csv")
 
-        # ── Plain text / Markdown / JSON ──────────────────────────────────
+        # ── Plain text / Markdown → DOCUMENT or MIXED / SEMANTIC_TEXT ────
         if ext in TEXT_EXTS or mime.startswith("text/plain"):
             return result(extract_text_file(path), "text-read")
 
+        # ── JSON → DOCUMENT or MIXED / SEMANTIC_TEXT ─────────────────────
         if ext == ".json" or mime == "application/json":
             return result(extract_text_file(path), "json-read")
 
-        # ── Code files — NEVER feed syntax to classifier ──────────────────
+        # ── Code files → NEVER feed syntax to classifier ──────────────────
+        # Router uses caption + cleaned filename only (e.g. Lab4_DBMS.sql → ACADEMICS)
+        # Generic filename with no caption → BYPASSED (handled in router.py)
         if ext in CODE_EXTS or "javascript" in mime:
             return {"extracted_text": "", "engine": "code-skip", "readable": False}
 
-        # ── ZIP ───────────────────────────────────────────────────────────
+        # ── ZIP → safe namelist, max 30 entries, never extract to disk ────
         if ext == ".zip" or mime in ("application/zip", "application/x-zip-compressed"):
             return result(extract_zip_clues(path), "zip-namelist")
 
-        # ── TAR / TAR.GZ ──────────────────────────────────────────────────
+        # ── TAR / TAR.GZ → safe namelist, max 30 entries ─────────────────
         if ext in (".tar", ".gz", ".tgz") or mime == "application/x-tar":
             return result(extract_tar_clues(path), "tar-namelist")
 
-        # ── Anything else (video, audio, RAR, 7z, …) ─────────────────────
+        # ── RAR / 7z → caption + archive filename only (no extraction) ───
+        if ext in (".rar", ".7z") or mime in (
+            "application/x-rar-compressed",
+            "application/x-rar",
+            "application/x-7z-compressed",
+        ):
+            return {"extracted_text": extract_rar_7z_clues(), "engine": "rar-7z-skip", "readable": False}
+
+        # ── Anything else (video, audio, unknown) ────────────────────────
         return {"extracted_text": "", "engine": "none", "readable": False}
 
     except Exception as exc:
-        print(f"⚠️  extractor failed [{ext}]: {exc}")
+        # Password-protected / corrupted file — catches cleanly, no crash.
+        # Returns readable=False so router classifies caption-only or BYPASSes.
+        print(f"⚠️  extractor failed [{ext}/{mime}]: {exc}")
         return {"extracted_text": "", "engine": "error", "readable": False}

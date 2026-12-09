@@ -9,8 +9,8 @@ no-op for existing tables and only bootstraps fresh installs.)
 from datetime import datetime
 
 from sqlalchemy import (
-    BigInteger, Boolean, Column, DateTime, ForeignKey, Index,
-    Integer, String, Text,
+    BigInteger, Boolean, Column, Computed, DateTime, ForeignKey, Index,
+    Integer, String, Text, UniqueConstraint,
 )
 from sqlalchemy.dialects.mysql import (
     DECIMAL, ENUM as MySQLEnum, INTEGER, JSON, TIMESTAMP, VARCHAR,
@@ -171,3 +171,70 @@ class UserNoticeState(Base):
 
     def __repr__(self):
         return f"<UserNoticeState user={self.user_id} notice={self.notice_id} read={self.is_read}>"
+
+
+# ---------------------------------------------------------------------------
+# 5. WhatsAppGroup  (registered groups: JID → human name + join code)
+# ---------------------------------------------------------------------------
+class WhatsAppGroup(Base):
+    __tablename__ = "whatsapp_groups"
+
+    id              = Column(INTEGER(unsigned=True), primary_key=True, autoincrement=True)
+    source_group_id = Column(VARCHAR(128), nullable=False, unique=True)  # WA JID
+    group_name      = Column(VARCHAR(255), nullable=False)
+    department      = Column(VARCHAR(100), nullable=True)
+    join_code       = Column(VARCHAR(24),  nullable=False, unique=True)
+    is_active       = Column(Boolean,    nullable=False, default=True)
+    created_at      = Column(TIMESTAMP,  nullable=False, default=datetime.utcnow)
+
+    users = relationship("User", back_populates="group", lazy="selectin")
+
+    def __repr__(self):
+        return f"<WhatsAppGroup id={self.id} {self.group_name} ({self.source_group_id})>"
+
+
+# ---------------------------------------------------------------------------
+# 6. User  (1 ADMIN + many STUDENTs per group, enforced in MySQL)
+# ---------------------------------------------------------------------------
+class User(Base):
+    __tablename__ = "users"
+
+    id            = Column(INTEGER(unsigned=True), primary_key=True, autoincrement=True)
+    group_id      = Column(INTEGER(unsigned=True),
+                           ForeignKey("whatsapp_groups.id"), nullable=False)
+    role          = Column(MySQLEnum("ADMIN", "STUDENT"), nullable=False, default="STUDENT")
+
+    # Login credentials
+    email         = Column(VARCHAR(255), nullable=False, unique=True)
+    password_hash = Column(VARCHAR(255), nullable=False)   # bcrypt
+
+    # Profile (shown in Admin's student directory)
+    full_name     = Column(VARCHAR(150), nullable=False)
+    roll_number   = Column(VARCHAR(50),  nullable=True)
+    academic_year = Column(VARCHAR(30),  nullable=True)
+    division      = Column(VARCHAR(20),  nullable=True)
+    phone         = Column(VARCHAR(20),  nullable=True)
+
+    # Status & audit
+    is_active     = Column(Boolean,   nullable=False, default=True)
+    last_login_at = Column(DateTime,  nullable=True)
+    created_at    = Column(TIMESTAMP, nullable=False, default=datetime.utcnow)
+    updated_at    = Column(TIMESTAMP, nullable=False, default=datetime.utcnow,
+                           onupdate=datetime.utcnow)
+
+    # DB-level one-admin-per-group lock (generated, never inserted manually)
+    admin_group_lock = Column(
+        INTEGER(unsigned=True),
+        Computed("CASE WHEN role = 'ADMIN' THEN group_id ELSE NULL END", persisted=True),
+    )
+
+    group = relationship("WhatsAppGroup", back_populates="users", lazy="selectin")
+
+    __table_args__ = (
+        UniqueConstraint("admin_group_lock", name="uq_one_admin_per_group"),
+        UniqueConstraint("group_id", "roll_number", name="uq_group_roll_number"),
+        Index("idx_group_role", "group_id", "role", "is_active"),
+    )
+
+    def __repr__(self):
+        return f"<User id={self.id} {self.email} role={self.role}>"

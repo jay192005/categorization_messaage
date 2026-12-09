@@ -65,8 +65,14 @@ function inspectMediaHeaders(msg) {
         }
         if (!caption) return { action: 'bypass', note: 'Video without caption — BYPASSED' };
     }
-    if (mime.startsWith('audio/') || msg.type === 'ptt' || msg.type === 'audio')
-        return { action: 'bypass', note: 'Audio/voice note — BYPASSED' };
+    if (mime.startsWith('audio/') || msg.type === 'ptt' || msg.type === 'audio') {
+        if (bytes > 0 && mb > MAX_AUDIO_MB) {
+            const note = `Voice note exceeds ${MAX_AUDIO_MB} MB — binary skipped`;
+            return caption ? { action: 'caption_only', note } : { action: 'bypass', note };
+        }
+        // Small voice note — download & upload so the Admin Queue can play it
+        return { action: 'download' };
+    }
     if (bytes > 0 && mb > MAX_MEDIA_MB) {
         const note = `File ${mb.toFixed(1)} MB exceeds MAX_MEDIA_MB ${MAX_MEDIA_MB} — binary skipped`;
         return caption ? { action: 'caption_only', note } : { action: 'bypass', note };
@@ -152,6 +158,9 @@ async function uploadMessage(params) {
             contentType: media_mime_type || 'application/octet-stream',
         });
         const resp = await _post('/api/classify_multipart', form, form.getHeaders());
+        // Delete the local temp file — main.py has already streamed its own
+        // permanent copy into uploads/. Keeping the decryptor copy is redundant.
+        try { fs.unlinkSync(media_saved_path); } catch { /* ignore */ }
         if (resp.data?.duplicate) return { duplicate: true, message_id, source: 'server' };
         markSeen(message_id);
         return resp.data;

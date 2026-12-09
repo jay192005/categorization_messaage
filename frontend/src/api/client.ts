@@ -35,9 +35,9 @@ async function req<T>(
   return res.json() as Promise<T>;
 }
 
-const get  = <T>(path: string, headers?: Record<string, string>) => req<T>('GET', path, undefined, headers);
-const post = <T>(path: string, body: unknown)                     => req<T>('POST', path, body);
-const patch = <T>(path: string, body: unknown)                    => req<T>('PATCH', path, body);
+const get   = <T>(path: string, headers?: Record<string, string>) => req<T>('GET',   path, undefined, headers);
+const post  = <T>(path: string, body: unknown, headers?: Record<string, string>) => req<T>('POST',  path, body, headers);
+const patch = <T>(path: string, body: unknown, headers?: Record<string, string>) => req<T>('PATCH', path, body, headers);
 
 // ---------------------------------------------------------------------------
 // Domain types (mirror backend/app/schemas.py)
@@ -187,9 +187,9 @@ export const toggleBookmark = (noticeId: number, userId: string) =>
   post<{ status: string; is_bookmarked: boolean }>(`/api/notices/${noticeId}/bookmark`, { user_id: userId });
 
 /** GET /api/admin/queue */
-export const fetchAdminQueue = (limit = 50, offset = 0, adminKey?: string) =>
+export const fetchAdminQueue = (limit = 50, offset = 0, token?: string) =>
   get<NoticeListResponse>(`/api/admin/queue?limit=${limit}&offset=${offset}`,
-    adminKey ? { 'X-Admin-Key': adminKey } : undefined);
+    token ? { Authorization: `Bearer ${token}` } : undefined);
 
 /** PATCH /api/admin/notices/{id}/review */
 export const reviewNotice = (
@@ -197,22 +197,22 @@ export const reviewNotice = (
   action: 'approve' | 'reject' | 'archive',
   reviewedBy: string,
   categories?: string[],
-  adminKey?: string,
+  token?: string,
 ) =>
   patch<{ status: string }>(`/api/admin/notices/${noticeId}/review`, {
     action, reviewed_by: reviewedBy,
     ...(categories ? { categories } : {}),
-  });
+  }, token ? { Authorization: `Bearer ${token}` } : undefined);
 
 /** GET /api/admin/notices */
-export const fetchAdminNotices = (status = 'REJECTED,ARCHIVED', limit = 50, offset = 0, adminKey?: string) =>
+export const fetchAdminNotices = (status = 'REJECTED,ARCHIVED', limit = 50, offset = 0, token?: string) =>
   get<NoticeListResponse>(`/api/admin/notices?status=${status}&limit=${limit}&offset=${offset}`,
-    adminKey ? { 'X-Admin-Key': adminKey } : undefined);
+    token ? { Authorization: `Bearer ${token}` } : undefined);
 
 /** GET /api/admin/analytics */
-export const fetchAnalytics = (adminKey?: string) =>
+export const fetchAnalytics = (token?: string) =>
   get<AdminAnalytics>('/api/admin/analytics',
-    adminKey ? { 'X-Admin-Key': adminKey } : undefined);
+    token ? { Authorization: `Bearer ${token}` } : undefined);
 
 /** PATCH /api/notices/edit */
 export const editNotice = (whatsappMessageId: string, newText: string) =>
@@ -220,3 +220,100 @@ export const editNotice = (whatsappMessageId: string, newText: string) =>
     whatsapp_message_id: whatsappMessageId,
     new_text: newText,
   });
+
+// ---------------------------------------------------------------------------
+// Auth types
+// ---------------------------------------------------------------------------
+export interface AuthUser {
+  id:              number
+  email:           string
+  full_name:       string
+  role:            'ADMIN' | 'STUDENT'
+  group_id:        number
+  group_name:      string | null
+  source_group_id: string | null
+  department:      string | null
+  join_code:       string | null   // only present for ADMIN
+  roll_number:     string | null
+  academic_year:   string | null
+  division:        string | null
+  phone:           string | null
+}
+
+export interface AuthToken {
+  access_token: string
+  token_type:   string
+  user:         AuthUser
+}
+
+export interface StudentRecord {
+  id:            number
+  full_name:     string
+  roll_number:   string | null
+  academic_year: string | null
+  division:      string | null
+  email:         string
+  phone:         string | null
+  is_active:     boolean
+  created_at:    string | null
+  last_login_at: string | null
+}
+
+export interface StudentListResp {
+  total:    number
+  students: StudentRecord[]
+}
+
+export interface RotateCodeResp {
+  join_code:  string
+  group_name: string
+}
+
+// ---------------------------------------------------------------------------
+// Auth API
+// ---------------------------------------------------------------------------
+
+/** POST /api/auth/login */
+export const login = (email: string, password: string) =>
+  req<AuthToken>('POST', '/api/auth/login', { email, password })
+
+/** POST /api/auth/student/signup */
+export const studentSignup = (body: {
+  join_code:     string
+  full_name:     string
+  email:         string
+  password:      string
+  roll_number?:  string
+  academic_year?: string
+  division?:     string
+  phone?:        string
+}) => req<AuthToken>('POST', '/api/auth/student/signup', body)
+
+/** GET /api/auth/me */
+export const fetchMe = (token: string) =>
+  req<AuthUser>('GET', '/api/auth/me', undefined, { Authorization: `Bearer ${token}` })
+
+/** GET /api/admin/students */
+export const fetchStudents = (token: string, params?: {
+  search?: string; academic_year?: string; division?: string; is_active?: boolean
+}) => {
+  const qs = new URLSearchParams()
+  if (params?.search)        qs.set('search',        params.search)
+  if (params?.academic_year) qs.set('academic_year', params.academic_year)
+  if (params?.division)      qs.set('division',      params.division)
+  if (params?.is_active !== undefined) qs.set('is_active', String(params.is_active))
+  const q = qs.toString()
+  return req<StudentListResp>('GET', `/api/admin/students${q ? '?' + q : ''}`,
+    undefined, { Authorization: `Bearer ${token}` })
+}
+
+/** PATCH /api/admin/students/{id}/status */
+export const setStudentStatus = (token: string, studentId: number, is_active: boolean) =>
+  req<{ status: string; student_id: number; is_active: boolean }>(
+    'PATCH', `/api/admin/students/${studentId}/status`, { is_active },
+    { Authorization: `Bearer ${token}` })
+
+/** POST /api/admin/group/rotate-code */
+export const rotateJoinCode = (token: string) =>
+  req<RotateCodeResp>('POST', '/api/admin/group/rotate-code', {},
+    { Authorization: `Bearer ${token}` })

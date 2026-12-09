@@ -51,6 +51,7 @@ function waTypeToEnum(waType) {
 function isExtractableMime(mime) {
     return Boolean(mime) && (
         mime.startsWith('image/') ||
+        mime.startsWith('audio/') ||
         mime.startsWith('application/') ||
         mime.startsWith('text/')
     );
@@ -79,7 +80,7 @@ function getMediaFields(msg) {
         }
     }
 
-    return { directPath, mediaKey, mimetype, mediaType: msg.type || 'image' };
+    return { directPath, mediaKey, mimetype, mediaType: msg.type === 'ptt' ? 'audio' : (msg.type || 'image') };
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -106,7 +107,7 @@ async function tryPuppeteerFields(msg, pupPage) {
                 const m = window.require('WAWebCollections').Msg.get(id);
                 if (!m) return null;
                 return { directPath: m.directPath || null, mediaKey: m.mediaKey || null,
-                         mimetype: m.mimetype || null, mediaType: m.type || 'image' };
+                         mimetype: m.mimetype || null, mediaType: m.type === 'ptt' ? 'audio' : (m.type || 'image') };
             } catch { return null; }
         }, msg.id._serialized);
 
@@ -264,7 +265,7 @@ const _handleMessage = async msg => {
         // whatsapp-web.js v1.34 throws "r" on getChat() — use fallback
         chat = {
             id:      { _serialized: remoteId },
-            name:    remoteId,
+            name:    'Department Group',
             isGroup: true,
         };
     }
@@ -334,6 +335,9 @@ const _handleMessage = async msg => {
     let mediaSavedPath = null;
     let mediaMime      = null;
     let mediaName      = msg._data?.filename || msg._data?.displayName || null;
+    if (!mediaName && (msg.type === 'audio' || msg.type === 'ptt')) {
+        mediaName = `voicenote_${(msg.id.id || '').replace(/[^a-zA-Z0-9]/g, '').slice(-12)}.ogg`;
+    }
     let mediaSize      = msg._data?.fileSize
                       || (msg._data?.fileLength ? parseInt(msg._data.fileLength, 10) : null);
 

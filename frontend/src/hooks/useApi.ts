@@ -118,20 +118,24 @@ export function useNoticeDetail(noticeId: number | undefined, userId?: string) {
   )
 }
 
-export function useAdminQueue(intervalMs = 20_000) {
-  return usePoll<NoticeListResponse>(() => fetchAdminQueue(100, 0), intervalMs, [])
-}
-
-export function useAdminArchive(intervalMs = 0) {
+export function useAdminQueue(intervalMs = 20_000, token?: string) {
   return usePoll<NoticeListResponse>(
-    () => fetchAdminNotices('REJECTED,ARCHIVED', 200, 0),
+    () => fetchAdminQueue(100, 0, token),
     intervalMs,
-    [],
+    [token],
   )
 }
 
-export function useAnalytics() {
-  return usePoll<AdminAnalytics>(() => fetchAnalytics(), 0, [])
+export function useAdminArchive(intervalMs = 0, token?: string) {
+  return usePoll<NoticeListResponse>(
+    () => fetchAdminNotices('REJECTED,ARCHIVED', 200, 0, token),
+    intervalMs,
+    [token],
+  )
+}
+
+export function useAnalytics(token?: string) {
+  return usePoll<AdminAnalytics>(() => fetchAnalytics(token), 0, [token])
 }
 
 // ── Optimistic read / bookmark mutations ──────────────────────────────────

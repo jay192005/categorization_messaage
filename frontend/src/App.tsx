@@ -30,18 +30,48 @@ import {
   useReadBookmarkState,
 } from './hooks/useApi'
 import {
+  fetchStudents,
+  login as apiLogin,
   markAllRead,
   reviewNotice,
+  rotateJoinCode,
+  setStudentStatus,
+  studentSignup,
 } from './api/client'
 import type {
   AdminAnalytics,
+  AuthUser,
   CategorySummary,
   ModelUsed,
   Notice,
+  StudentRecord,
 } from './api/client'
 import { searchNotices } from './api/client'
 
-// ─── stable user identity ───────────────────────────────────────────────────
+// ─── auth persistence ────────────────────────────────────────────────────────
+const TOKEN_KEY = 'nf_token'
+const USER_KEY  = 'nf_user'
+
+function loadAuth(): { token: string; user: AuthUser } | null {
+  try {
+    const t = localStorage.getItem(TOKEN_KEY)
+    const u = localStorage.getItem(USER_KEY)
+    if (t && u) return { token: t, user: JSON.parse(u) }
+  } catch { /* ignore */ }
+  return null
+}
+
+function saveAuth(token: string, user: AuthUser) {
+  localStorage.setItem(TOKEN_KEY, token)
+  localStorage.setItem(USER_KEY, JSON.stringify(user))
+}
+
+function clearAuth() {
+  localStorage.removeItem(TOKEN_KEY)
+  localStorage.removeItem(USER_KEY)
+}
+
+// legacy anonymous uid kept for backward-compat with un-scoped API calls
 function getOrCreateUserId(): string {
   const KEY = 'nf_uid'
   let id = localStorage.getItem(KEY)
@@ -51,7 +81,7 @@ function getOrCreateUserId(): string {
   }
   return id
 }
-const UID = getOrCreateUserId()
+const ANON_UID = getOrCreateUserId()
 
 // ─── icon atlas ─────────────────────────────────────────────────────────────
 const PATHS: Record<string, string> = {
@@ -80,6 +110,9 @@ const PATHS: Record<string, string> = {
   mic:      'M9 2h6v13H9zM5 10v2a7 7 0 0 0 14 0v-2M12 19v4m-4 0h8',
   play:     'm8 4 13 8-13 8z',
   zoom:     'M11 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm0 5v3m0 2v.1M21 21l-4.35-4.35',
+  users:    'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M23 21v-2a4 4 0 0 1-3-3.87M16 3.13a4 4 0 0 1 0 7.75M9 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
+  copy:     'M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-4-4h-6M14 3v5h5M10 11h4M10 15h4',
+  logout:   'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9',
 }
 function Icon({ name, size = 18, cls = '' }: { name: string; size?: number; cls?: string }) {
   return (
@@ -93,12 +126,12 @@ function Icon({ name, size = 18, cls = '' }: { name: string; size?: number; cls?
 
 // ─── category metadata ───────────────────────────────────────────────────────
 const CATS = [
-  { name: 'Academics',      desc: 'Exams, classes & coursework',         icon: 'book',     color: '#4338ca', tint: '#eef2ff', key: 'ACADEMICS' },
+  { name: 'Academics',      desc: 'Exams, classes & coursework',         icon: 'book',     color: '#1e3a8a', tint: '#eff6ff', key: 'ACADEMICS' },
   { name: 'Careers',        desc: 'Internships, placements & drives',    icon: 'case',     color: '#047857', tint: '#ecfdf5', key: 'CAREERS' },
-  { name: 'Events',         desc: 'Hackathons, workshops & campus life', icon: 'calendar', color: '#6d28d9', tint: '#f5f3ff', key: 'EVENTS' },
-  { name: 'Administration', desc: 'Fees, forms & official circulars',    icon: 'building', color: '#1d4ed8', tint: '#eff6ff', key: 'ADMINISTRATION' },
+  { name: 'Events',         desc: 'Hackathons, workshops & campus life', icon: 'calendar', color: '#c2410c', tint: '#fff7ed', key: 'EVENTS' },
+  { name: 'Administration', desc: 'Fees, forms & official circulars',    icon: 'building', color: '#0e7490', tint: '#ecfeff', key: 'ADMINISTRATION' },
   { name: 'Urgent Action',  desc: 'Time-sensitive notices & deadlines',  icon: 'alert',    color: '#be123c', tint: '#fff1f2', key: 'URGENT_ACTION' },
-  { name: 'Other',          desc: 'General updates & announcements',     icon: 'chat',     color: '#475569', tint: '#f1f5f9', key: 'OTHER' },
+  { name: 'Other',          desc: 'General updates & announcements',     icon: 'chat',     color: '#78716c', tint: '#fafaf9', key: 'OTHER' },
 ] as const
 type CatKey = typeof CATS[number]['key']
 const CAT_IDX: Record<CatKey, number> = { ACADEMICS: 0, CAREERS: 1, EVENTS: 2, ADMINISTRATION: 3, URGENT_ACTION: 4, OTHER: 5 }
@@ -142,6 +175,11 @@ function fmt(bytes?: number | null) {
   if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`
   if (bytes >= 1e3) return `${Math.round(bytes / 1e3)} KB`
   return `${bytes} B`
+}
+function groupName(n: UINotice): string {
+  const raw = n.source_group
+  if (!raw || raw.includes('@g.us')) return 'Department Group'
+  return raw
 }
 type MKind = 'TEXT' | 'IMAGE' | 'DOCUMENT' | 'VIDEO' | 'AUDIO' | 'POLL' | 'OTHER'
 function mediaKind(n: UINotice): MKind {
@@ -200,8 +238,8 @@ function MediaChip({ n }: { n: UINotice }) {
 function QuotedReply({ text }: { text: string | null }) {
   if (!text) return null
   return (
-    <blockquote className="my-2 rounded-r-lg border-l-2 border-indigo-400 bg-indigo-50 px-3 py-2 text-sm text-slate-700">
-      <strong className="mb-0.5 block text-xs font-bold uppercase tracking-wide text-indigo-600">Quoted message</strong>
+    <blockquote className="my-2 rounded-r-lg border-l-2 border-slate-400 bg-slate-50 px-3 py-2 text-sm text-slate-700">
+      <strong className="mb-0.5 block text-xs font-bold uppercase tracking-wide text-slate-600">Quoted message</strong>
       {text}
     </blockquote>
   )
@@ -254,7 +292,7 @@ function NoticeMedia({ n, full, onZoom }: { n: UINotice; full: boolean; onZoom?:
           ? <p className="text-sm text-slate-500">Video preview unavailable.</p>
           : <video controls preload="metadata" src={src} onError={() => setFailed(true)}
               className="aspect-video w-full rounded-xl bg-slate-900" />}
-        <a href={src} download={nm} className={`${btn} border border-slate-200 bg-white text-indigo-700`}>Download Video</a>
+        <a href={src} download={nm} className={`${btn} border border-slate-200 bg-white text-teal-700`}>Download Video</a>
       </div>
     )
   }
@@ -267,6 +305,7 @@ function NoticeMedia({ n, full, onZoom }: { n: UINotice; full: boolean; onZoom?:
           ? <p className="text-xs text-slate-500">Audio unavailable.</p>
           : <audio controls preload="metadata" src={src} onError={() => setFailed(true)} className="w-full" />
       )}
+      {full && !src && <p className="text-xs text-slate-400">Voice note not transferred (size limit) — listen to the original in WhatsApp.</p>}
       {!full && <p className="text-xs text-slate-400">Open notice to play audio.</p>}
     </div>
   )
@@ -276,7 +315,7 @@ function NoticeMedia({ n, full, onZoom }: { n: UINotice; full: boolean; onZoom?:
       <div className="flex flex-wrap items-center gap-2">
         <Icon name="file" size={15} />
         <span className="min-w-0 break-all font-semibold">{nm}{sz ? ` · ${sz}` : ''}</span>
-        {full && src && <a href={src} download={nm} className={`${btn} border border-slate-200 bg-white text-indigo-700`}>Download</a>}
+        {full && src && <a href={src} download={nm} className={`${btn} border border-slate-200 bg-white text-teal-700`}>Download</a>}
       </div>
       {!src && <p className="mt-1 text-xs text-slate-400">Attachment unavailable.</p>}
     </div>
@@ -301,7 +340,7 @@ function NoticeMedia({ n, full, onZoom }: { n: UINotice; full: boolean; onZoom?:
   return (
     <div className={box}>
       <div className="flex items-center gap-2"><Icon name="file" size={15} /> {nm}</div>
-      {full && src && <a href={src} download={nm} className={`${btn} mt-2 border border-slate-200 bg-white text-indigo-700`}>Download</a>}
+      {full && src && <a href={src} download={nm} className={`${btn} mt-2 border border-slate-200 bg-white text-teal-700`}>Download</a>}
     </div>
   )
 }
@@ -361,6 +400,333 @@ function ABar({ label, value, max, color }: { label: string; value: number; max:
   )
 }
 
+// ─── login screen ────────────────────────────────────────────────────────────
+function LoginScreen({ onAuth, onSignup }: {
+  onAuth: (token: string, user: AuthUser) => void
+  onSignup: () => void
+}) {
+  const [email, setEmail]   = useState('')
+  const [pass,  setPass]    = useState('')
+  const [err,   setErr]     = useState('')
+  const [busy,  setBusy]    = useState(false)
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
+    setErr(''); setBusy(true)
+    try {
+      const res = await apiLogin(email, pass)
+      saveAuth(res.access_token, res.user)
+      onAuth(res.access_token, res.user)
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Login failed')
+    } finally { setBusy(false) }
+  }
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
+      <div className={`${card} w-full max-w-sm p-8`}>
+        <div className="mb-6 flex items-center gap-3">
+          <div className="grid size-10 place-items-center rounded-xl bg-teal-700 text-white">
+            <Icon name="bolt" size={20} />
+          </div>
+          <div>
+            <p className="text-xl font-extrabold">NoticeFlow</p>
+            <p className="text-xs text-slate-400">Sign in to your account</p>
+          </div>
+        </div>
+        <form onSubmit={submit} className="space-y-4">
+          <label className="block">
+            <span className="mb-1 block text-sm font-semibold text-slate-700">Email</span>
+            <input type="email" required autoComplete="email" value={email}
+              onChange={e => setEmail(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-400 focus:outline-none focus:ring-2 focus:ring-teal-100" />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-sm font-semibold text-slate-700">Password</span>
+            <input type="password" required autoComplete="current-password" value={pass}
+              onChange={e => setPass(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-400 focus:outline-none focus:ring-2 focus:ring-teal-100" />
+          </label>
+          {err && <p className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{err}</p>}
+          <button type="submit" disabled={busy}
+            className="w-full rounded-lg bg-teal-700 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+            {busy ? 'Signing in…' : 'Sign In'}
+          </button>
+        </form>
+        <p className="mt-5 text-center text-sm text-slate-500">
+          No account?{' '}
+          <button onClick={onSignup} className="font-semibold text-teal-700 hover:underline">
+            Sign up with join code
+          </button>
+        </p>
+      </div>
+    </div>
+  )
+}
+
+// ─── signup screen ────────────────────────────────────────────────────────────
+function SignupScreen({ onAuth, onLogin }: {
+  onAuth:  (token: string, user: AuthUser) => void
+  onLogin: () => void
+}) {
+  const [form, setForm] = useState({
+    join_code: '', full_name: '', email: '', password: '',
+    roll_number: '', academic_year: '', division: '', phone: '',
+  })
+  const [err,  setErr]  = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
+    setForm(prev => ({ ...prev, [k]: e.target.value }))
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
+    setErr(''); setBusy(true)
+    try {
+      const res = await studentSignup({
+        join_code:     form.join_code.trim().toUpperCase(),
+        full_name:     form.full_name,
+        email:         form.email,
+        password:      form.password,
+        roll_number:   form.roll_number   || undefined,
+        academic_year: form.academic_year || undefined,
+        division:      form.division      || undefined,
+        phone:         form.phone         || undefined,
+      })
+      saveAuth(res.access_token, res.user)
+      onAuth(res.access_token, res.user)
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Signup failed')
+    } finally { setBusy(false) }
+  }
+
+  const inp = 'w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-400 focus:outline-none focus:ring-2 focus:ring-teal-100'
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-8">
+      <div className={`${card} w-full max-w-md p-8`}>
+        <div className="mb-6 flex items-center gap-3">
+          <div className="grid size-10 place-items-center rounded-xl bg-teal-700 text-white">
+            <Icon name="bolt" size={20} />
+          </div>
+          <div>
+            <p className="text-xl font-extrabold">NoticeFlow</p>
+            <p className="text-xs text-slate-400">Create your student account</p>
+          </div>
+        </div>
+        <form onSubmit={submit} className="space-y-3">
+          <label className="block">
+            <span className="mb-1 block text-sm font-semibold text-slate-700">Group Join Code <span className="text-rose-500">*</span></span>
+            <input required placeholder="e.g. BEAIDS-2027" value={form.join_code} onChange={set('join_code')} className={inp} />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-sm font-semibold text-slate-700">Full Name <span className="text-rose-500">*</span></span>
+            <input required value={form.full_name} onChange={set('full_name')} className={inp} />
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="mb-1 block text-sm font-semibold text-slate-700">Roll No / PRN</span>
+              <input value={form.roll_number} onChange={set('roll_number')} className={inp} />
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-sm font-semibold text-slate-700">Year</span>
+              <select value={form.academic_year} onChange={set('academic_year')} className={inp}>
+                <option value="">Select</option>
+                {['FE','SE','TE','BE'].map(y => <option key={y}>{y}</option>)}
+              </select>
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="mb-1 block text-sm font-semibold text-slate-700">Division</span>
+              <select value={form.division} onChange={set('division')} className={inp}>
+                <option value="">Select</option>
+                {['A','B','C'].map(d => <option key={d}>{d}</option>)}
+              </select>
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-sm font-semibold text-slate-700">Phone</span>
+              <input type="tel" value={form.phone} onChange={set('phone')} className={inp} />
+            </label>
+          </div>
+          <label className="block">
+            <span className="mb-1 block text-sm font-semibold text-slate-700">Email <span className="text-rose-500">*</span></span>
+            <input type="email" required value={form.email} onChange={set('email')} className={inp} />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-sm font-semibold text-slate-700">Password <span className="text-rose-500">*</span></span>
+            <input type="password" required minLength={8} value={form.password} onChange={set('password')} className={inp} />
+          </label>
+          {err && <p className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{err}</p>}
+          <button type="submit" disabled={busy}
+            className="w-full rounded-lg bg-teal-700 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+            {busy ? 'Creating account…' : 'Create Account'}
+          </button>
+        </form>
+        <p className="mt-5 text-center text-sm text-slate-500">
+          Already have an account?{' '}
+          <button onClick={onLogin} className="font-semibold text-teal-700 hover:underline">Sign in</button>
+        </p>
+      </div>
+    </div>
+  )
+}
+
+// ─── students panel ───────────────────────────────────────────────────────────
+function StudentsPanel({ token, user, onTell }: {
+  token: string; user: AuthUser; onTell: (msg: string, err?: boolean) => void
+}) {
+  const [data,       setData]       = useState<{ total: number; students: StudentRecord[] } | null>(null)
+  const [loading,    setLoading]    = useState(true)
+  const [search,     setSearch]     = useState('')
+  const [filterYear, setFilterYear] = useState('')
+  const [filterDiv,  setFilterDiv]  = useState('')
+  const [joinCode,   setJoinCode]   = useState(user.join_code ?? '')
+  const [rotating,   setRotating]   = useState(false)
+  const [copied,     setCopied]     = useState(false)
+
+  async function load() {
+    setLoading(true)
+    try {
+      const res = await fetchStudents(token, {
+        search:        search        || undefined,
+        academic_year: filterYear    || undefined,
+        division:      filterDiv     || undefined,
+      })
+      setData(res)
+    } catch (e) { onTell(e instanceof Error ? e.message : 'Failed to load students', true) }
+    finally { setLoading(false) }
+  }
+
+  useEffect(() => { load() }, [search, filterYear, filterDiv])
+
+  async function toggleStatus(s: StudentRecord) {
+    try {
+      await setStudentStatus(token, s.id, !s.is_active)
+      onTell(`${s.full_name} ${s.is_active ? 'disabled' : 'enabled'}`)
+      load()
+    } catch (e) { onTell(e instanceof Error ? e.message : 'Error', true) }
+  }
+
+  async function rotate() {
+    if (!confirm('Generate a new join code? The old code will stop working immediately.')) return
+    setRotating(true)
+    try {
+      const res = await rotateJoinCode(token)
+      setJoinCode(res.join_code)
+      onTell(`New join code: ${res.join_code}`)
+    } catch (e) { onTell(e instanceof Error ? e.message : 'Error', true) }
+    finally { setRotating(false) }
+  }
+
+  function copyCode() {
+    navigator.clipboard.writeText(joinCode).then(() => {
+      setCopied(true); setTimeout(() => setCopied(false), 2000)
+    }).catch(() => onTell('Clipboard unavailable', true))
+  }
+
+  return (
+    <>
+      <h1 className="mb-4 text-3xl font-extrabold">Group Students</h1>
+
+      {/* invite card */}
+      <div className={`${card} mb-5 p-5`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-xs font-bold uppercase tracking-widest text-teal-700">Group</p>
+            <p className="mt-0.5 text-lg font-extrabold">{user.group_name ?? 'Your Group'}</p>
+            <p className="text-sm text-slate-500">{data?.total ?? '—'} registered students</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm font-bold tracking-widest text-slate-800">
+              {joinCode}
+            </div>
+            <button onClick={copyCode}
+              className={`${btn} border ${copied ? 'border-teal-200 bg-teal-50 text-teal-700' : 'border-slate-200'}`}>
+              <Icon name="copy" size={14} />{copied ? 'Copied!' : 'Copy Code'}
+            </button>
+            <button onClick={rotate} disabled={rotating}
+              className={`${btn} border border-slate-200 disabled:opacity-50`}>
+              <Icon name="refresh" size={14} />{rotating ? 'Rotating…' : 'Regenerate'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* filters */}
+      <div className="mb-4 flex flex-wrap gap-2">
+        <input aria-label="Search students" placeholder="Name, email or roll no…"
+          value={search} onChange={e => setSearch(e.target.value)}
+          className="min-h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm flex-1 min-w-[200px]" />
+        <select value={filterYear} onChange={e => setFilterYear(e.target.value)}
+          className="min-h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm">
+          <option value="">All Years</option>
+          {['FE','SE','TE','BE'].map(y => <option key={y}>{y}</option>)}
+        </select>
+        <select value={filterDiv} onChange={e => setFilterDiv(e.target.value)}
+          className="min-h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm">
+          <option value="">All Divisions</option>
+          {['A','B','C'].map(d => <option key={d}>{d}</option>)}
+        </select>
+      </div>
+
+      {/* table */}
+      <div className={`${card} overflow-x-auto`}>
+        <table className="w-full text-left text-sm">
+          <thead className="bg-slate-50 text-xs font-semibold text-slate-500">
+            <tr>
+              {['Full Name','Roll No / PRN','Year & Div','Email','Phone','Joined','Status',''].map(h => (
+                <th key={h} className="px-4 py-3 whitespace-nowrap">{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {loading
+              ? Array.from({length: 5}).map((_, i) => (
+                  <tr key={i} className="border-t border-slate-100">
+                    {Array.from({length: 8}).map((_, j) => (
+                      <td key={j} className="px-4 py-3"><div className="h-4 animate-pulse rounded bg-slate-100" /></td>
+                    ))}
+                  </tr>
+                ))
+              : (data?.students ?? []).map(s => (
+                <tr key={s.id} className={`border-t border-slate-100 ${!s.is_active ? 'opacity-60' : ''}`}>
+                  <td className="px-4 py-3 font-medium">{s.full_name}</td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate-500">{s.roll_number ?? '—'}</td>
+                  <td className="px-4 py-3 text-slate-500">{[s.academic_year, s.division].filter(Boolean).join(' / ') || '—'}</td>
+                  <td className="px-4 py-3 text-slate-500">{s.email}</td>
+                  <td className="px-4 py-3 text-slate-500">{s.phone ?? '—'}</td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate-400">
+                    {s.created_at ? new Date(s.created_at).toLocaleDateString() : '—'}
+                  </td>
+                  <td className="px-4 py-3">
+                    <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-bold ${s.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>
+                      {s.is_active ? 'Active' : 'Disabled'}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3">
+                    <button onClick={() => toggleStatus(s)}
+                      className={`rounded-lg border px-3 py-1 text-xs font-semibold transition-colors ${
+                        s.is_active
+                          ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                          : 'border-teal-200 bg-teal-50 text-teal-700 hover:bg-teal-100'
+                      }`}>
+                      {s.is_active ? 'Deactivate' : 'Reactivate'}
+                    </button>
+                  </td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+        {!loading && (data?.students ?? []).length === 0 && (
+          <p className="p-8 text-center text-sm text-slate-400">No students match this filter.</p>
+        )}
+      </div>
+    </>
+  )
+}
+
 // ─── zoom lightbox ────────────────────────────────────────────────────────────
 function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
   useEffect(() => {
@@ -415,7 +781,7 @@ function ArchivePanel({ notices, onRestore }: { notices: UINotice[]; onRestore: 
                 <td className="px-4 py-3 text-xs text-slate-400">{n.reviewed_by ?? '—'}</td>
                 <td className="px-4 py-3">
                   <button onClick={() => onRestore(n)}
-                    className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100">
+                    className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-semibold text-teal-700 hover:bg-teal-100">
                     Restore
                   </button>
                 </td>
@@ -431,7 +797,16 @@ function ArchivePanel({ notices, onRestore }: { notices: UINotice[]; onRestore: 
 
 // ─── main app ─────────────────────────────────────────────────────────────────
 export default function App() {
-  // navigation & UI state
+  // ── auth state — must be first so hooks are always called ─────────────────
+  const stored = loadAuth()
+  const [token,    setToken]    = useState<string | null>(stored?.token ?? null)
+  const [authUser, setAuthUser] = useState<AuthUser | null>(stored?.user ?? null)
+  const [authView, setAuthView] = useState<'login' | 'signup'>('login')
+
+  const isAdmin = authUser?.role === 'ADMIN'
+  const UID     = authUser ? String(authUser.id) : ANON_UID
+
+  // ── navigation & UI state ─────────────────────────────────────────────────
   const [page,       setPage]       = useState('Dashboard')
   const [admin,      setAdmin]      = useState(false)
   const [sideOpen,   setSideOpen]   = useState(false)
@@ -456,6 +831,20 @@ export default function App() {
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const debounce   = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
+  function handleAuth(t: string, u: AuthUser) {
+    setToken(t); setAuthUser(u)
+    setPage('Dashboard')
+    setAdmin(u.role === 'ADMIN')
+  }
+  function handleLogout() {
+    clearAuth(); setToken(null); setAuthUser(null); setAdmin(false); setPage('Dashboard')
+  }
+
+  // ── show login/signup before any data hooks fire ───────────────────────────
+  // (all useState/useRef above; data hooks below use intervalMs=0 when no token)
+  const authenticated = Boolean(token && authUser)
+  const dataInterval  = (ms: number) => authenticated ? ms : 0
+
   // routing state
   const cat    = page.startsWith('cat-') ? Number(page.slice(4)) : -1
   const catKey = cat >= 0 ? CATS[cat].key : undefined
@@ -463,10 +852,9 @@ export default function App() {
   const isListing = isSearch || cat >= 0 || page === 'All Notices Feed' || page === 'Saved / Bookmarked'
 
   // ── live API ──────────────────────────────────────────────────────────────
-  const { data: health, error: healthErr } = useHealth(30_000)
-  const { data: summary, loading: sumLoad, error: sumErr, refresh: refreshSummary } = useCategoriesSummary(UID, 15_000)
+  const { data: health, error: healthErr } = useHealth(dataInterval(30_000))
+  const { data: summary, loading: sumLoad, error: sumErr, refresh: refreshSummary } = useCategoriesSummary(UID, dataInterval(15_000))
   const { reads, bms, setRead, toggleBm, bulkRead } = useReadBookmarkState(UID)
-
   const noticeParams = useMemo(() => {
     let msgType: string | undefined
     switch (filter) {
@@ -484,14 +872,14 @@ export default function App() {
       dual_only:       filter === 'Dual-Routed' ? true : undefined,
       sort, user_id: UID, limit: 100,
     }
-  }, [catKey, filter, sort, page])
+  }, [catKey, filter, sort, page, UID])
 
-  const { data: noticesResp, loading: notLoad, error: notErr, refresh: refreshNotices } = useNotices(noticeParams, 15_000)
-  const { data: queueResp,   loading: qLoad,   error: qErr,  refresh: refreshQueue }   = useAdminQueue(admin ? 15_000 : 0)
-  const { data: archiveResp, refresh: refreshArchive } = useAdminArchive(admin ? 60_000 : 0)
-  const { data: analytics, loading: analyticsLoad, refresh: refreshAnalytics } = useAnalytics()
+  const { data: noticesResp, loading: notLoad, error: notErr, refresh: refreshNotices } = useNotices(noticeParams, dataInterval(15_000))
+  const { data: queueResp,   loading: qLoad,   error: qErr,  refresh: refreshQueue }   = useAdminQueue(isAdmin ? dataInterval(15_000) : 0, token ?? undefined)
+  const { data: archiveResp, refresh: refreshArchive } = useAdminArchive(isAdmin ? dataInterval(60_000) : 0, token ?? undefined)
+  const { data: analytics, loading: analyticsLoad, refresh: refreshAnalytics } = useAnalytics(token ?? undefined)
 
-  // debounced search
+  // ── debounced search ──────────────────────────────────────────────────────
   useEffect(() => {
     clearTimeout(debounce.current)
     if (!searchQ.trim()) { setSearchData([]); return }
@@ -503,25 +891,64 @@ export default function App() {
       } catch { setSearchData([]) }
       finally { setSearchLoad(false) }
     }, 300)
-  }, [searchQ])
+  }, [searchQ, UID])
 
-  // enriched lists
+  // ── enriched lists ────────────────────────────────────────────────────────
   const enrichList = useCallback((ns: Notice[]) => ns.map(n => enrich(n, reads, bms)), [reads, bms])
+  const liveList   = useMemo(() => enrichList(isSearch ? searchData : (noticesResp?.notices ?? [])), [enrichList, isSearch, searchData, noticesResp])
+  const published  = useMemo(() => enrichList(noticesResp?.notices ?? []).filter(n => n.status === 'PUBLISHED'), [enrichList, noticesResp])
+  const unread     = published.filter(n => !n.read)
+  const pending    = useMemo(() => enrichList(queueResp?.notices ?? []), [enrichList, queueResp])
+  const archived   = useMemo(() => enrichList(archiveResp?.notices ?? []), [enrichList, archiveResp])
 
-  const liveList    = useMemo(() => enrichList(isSearch ? searchData : (noticesResp?.notices ?? [])), [enrichList, isSearch, searchData, noticesResp])
-  const published   = useMemo(() => enrichList(noticesResp?.notices ?? []).filter(n => n.status === 'PUBLISHED'), [enrichList, noticesResp])
-  const unread      = published.filter(n => !n.read)
-  const pending     = useMemo(() => enrichList(queueResp?.notices ?? []), [enrichList, queueResp])
-  const archived    = useMemo(() => enrichList(archiveResp?.notices ?? []), [enrichList, archiveResp])
+  // ── computed stats ────────────────────────────────────────────────────────
   const reviewItem  = queueSel !== undefined ? pending.find(n => n.id === queueSel) : pending[0]
   const detailItem  = detailId !== undefined ? liveList.find(n => n.id === detailId) ?? pending.find(n => n.id === detailId) : undefined
+  const today       = published.filter(n => new Date(n.received_at).toDateString() === new Date().toDateString()).length
+  const autoP       = published.filter(n => !n.reviewed_by).length
+  const autoRatio   = published.length ? Math.round((autoP / published.length) * 100) : 0
+  const urgent      = unread.find(n => n.ci === 4) ?? unread.find(n => n.ci2 === 4)
+  const botOnline   = health?.bot_online ?? false
 
-  // stats
-  const today    = published.filter(n => new Date(n.received_at).toDateString() === new Date().toDateString()).length
-  const autoP    = published.filter(n => !n.reviewed_by).length
-  const autoRatio = published.length ? Math.round((autoP / published.length) * 100) : 0
-  const urgent   = unread.find(n => n.ci === 4) ?? unread.find(n => n.ci2 === 4)
-  const botOnline = health?.bot_online ?? false
+  // ── effects ───────────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (reviewItem) setAssign({ p: reviewItem.ci, s: reviewItem.ci2 })
+  }, [reviewItem?.id])
+
+  useEffect(() => {
+    const d = dialogRef.current
+    if (!d) return
+    if (detailItem && !d.open) d.showModal()
+    else if (!detailItem && d.open) d.close()
+  }, [detailItem])
+
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); searchRef.current?.focus() }
+      if (e.key === 'Escape') { setBellOpen(false); setProfOpen(false) }
+    }
+    window.addEventListener('keydown', h)
+    return () => window.removeEventListener('keydown', h)
+  }, [])
+
+  useEffect(() => {
+    if (!profOpen) return
+    const h = (e: PointerEvent) => {
+      if (!profRef.current?.contains(e.target as Node) && !profTrig.current?.contains(e.target as Node)) setProfOpen(false)
+    }
+    document.addEventListener('pointerdown', h)
+    return () => document.removeEventListener('pointerdown', h)
+  }, [profOpen])
+
+  // ── render login / signup before dashboard ─────────────────────────────────
+  if (!authenticated) {
+    if (authView === 'signup') return <SignupScreen onAuth={handleAuth} onLogin={() => setAuthView('login')} />
+    return <LoginScreen onAuth={handleAuth} onSignup={() => setAuthView('signup')} />
+  }
+
+  // past this point authUser and token are guaranteed non-null
+  const user = authUser!
+  const tok  = token!
 
   // ── toast ─────────────────────────────────────────────────────────────────
   function tell(text: string, err = false) {
@@ -555,7 +982,7 @@ export default function App() {
       ? [CATS[assign.p].key, ...(assign.s !== undefined ? [CATS[assign.s].key] : [])]
       : undefined
     try {
-      await reviewNotice(n.id, action, 'admin', catNames)
+      await reviewNotice(n.id, action, authUser?.full_name ?? 'admin', catNames, tok)
       tell(action === 'approve' ? `Published to ${CATS[assign.p].name}` : action === 'reject' ? 'Rejected' : 'Archived')
       refreshQueue(); refreshNotices(); refreshSummary()
       if (detailId === n.id) setDetailId(undefined)
@@ -563,46 +990,16 @@ export default function App() {
     } catch (e) { tell(e instanceof Error ? e.message : 'Error', true) }
   }
 
-  // ── effects ───────────────────────────────────────────────────────────────
-  useEffect(() => {
-    if (reviewItem) setAssign({ p: reviewItem.ci, s: reviewItem.ci2 })
-  }, [reviewItem?.id])
-
-  useEffect(() => {
-    const d = dialogRef.current
-    if (!d) return
-    if (detailItem && !d.open) d.showModal()
-    else if (!detailItem && d.open) d.close()
-  }, [detailItem])
-
-  useEffect(() => {
-    const h = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); searchRef.current?.focus() }
-      if (e.key === 'Escape') { setBellOpen(false); setProfOpen(false) }
-    }
-    window.addEventListener('keydown', h)
-    return () => window.removeEventListener('keydown', h)
-  }, [])
-
-  useEffect(() => {
-    if (!profOpen) return
-    const h = (e: PointerEvent) => {
-      if (!profRef.current?.contains(e.target as Node) && !profTrig.current?.contains(e.target as Node)) setProfOpen(false)
-    }
-    document.addEventListener('pointerdown', h)
-    return () => document.removeEventListener('pointerdown', h)
-  }, [profOpen])
-
   // ── nav helpers ───────────────────────────────────────────────────────────
   const NAV       = [['Dashboard','grid'],['All Notices Feed','feed'],['Saved / Bookmarked','save']]
-  const ADMIN_NAV = [['Admin Review Queue','shield'],['Rejected & Archived','archive'],['Routing Analytics','chart']]
+  const ADMIN_NAV = [['Admin Review Queue','shield'],['Group Students','users'],['Rejected & Archived','archive'],['Routing Analytics','chart']]
   const FILTERS   = ['All','Unread Only','Text','Images','Videos','Files & Docs','Audio & Polls','Dual-Routed']
 
   function NavBtn([label, icon]: string[]) {
     const active = page === label
     return (
       <button key={label} onClick={() => go(label)} aria-current={active ? 'page' : undefined}
-        className={`flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-sm font-semibold transition-colors ${active ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-100'}`}>
+        className={`flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-sm font-semibold transition-colors ${active ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
         <Icon name={icon} />
         <span className="flex-1">{label}</span>
         {label === 'Admin Review Queue' && pending.length > 0 && (
@@ -629,12 +1026,12 @@ export default function App() {
         {/* ── sidebar ──────────────────────────────────────────────────────── */}
         <aside className={`${sideOpen ? 'flex' : 'hidden lg:flex'} fixed inset-y-0 left-0 z-30 w-60 flex-col border-r border-slate-200 bg-white lg:sticky lg:top-0 lg:h-screen`}>
           <div className="flex h-[72px] items-center gap-3 border-b border-slate-100 px-4">
-            <div className="grid size-9 shrink-0 place-items-center rounded-xl bg-indigo-600 text-white shadow">
+            <div className="grid size-9 shrink-0 place-items-center rounded-xl bg-teal-700 text-white shadow">
               <Icon name="bolt" size={19} />
             </div>
             <div className="min-w-0">
               <p className="truncate text-lg font-extrabold">NoticeFlow</p>
-              <p className="truncate text-xs text-slate-400">AI &amp; DS Dept.</p>
+              <p className="truncate text-xs text-slate-400">{user.group_name ?? 'AI & DS Dept.'}</p>
             </div>
             <button className="ml-auto rounded-lg p-1 text-slate-400 hover:bg-slate-100 lg:hidden" onClick={() => setSideOpen(false)}>
               <Icon name="close" size={16} />
@@ -646,7 +1043,7 @@ export default function App() {
             {NAV.map(NavBtn)}
           </nav>
 
-          {admin && (
+          {isAdmin && (
             <nav className="mt-5 space-y-0.5 px-2.5">
               <p className="mb-1 px-2 text-[10px] font-bold uppercase tracking-widest text-slate-400">Administration</p>
               {ADMIN_NAV.map(NavBtn)}
@@ -679,7 +1076,7 @@ export default function App() {
             </button>
 
             {/* search */}
-            <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-slate-400 focus-within:border-indigo-300 focus-within:bg-white focus-within:ring-2 focus-within:ring-indigo-100">
+            <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-slate-400 focus-within:border-teal-300 focus-within:bg-white focus-within:ring-2 focus-within:ring-teal-100">
               <Icon name="search" size={15} />
               <input ref={searchRef} aria-label="Search notices"
                 placeholder="Search notices, text, sender… (Ctrl K)"
@@ -691,26 +1088,18 @@ export default function App() {
                 : <kbd className="hidden rounded border border-slate-200 bg-white px-1.5 py-0.5 text-xs xl:block">Ctrl K</kbd>}
             </div>
 
-            {/* admin toggle */}
-            <button className={`${btn} ${admin ? 'border border-indigo-200 bg-indigo-50 text-indigo-700' : 'border border-slate-200'}`}
-              aria-pressed={admin}
-              onClick={() => { setAdmin(a => !a); if (admin && ADMIN_NAV.some(([p]) => p === page)) go('Dashboard') }}>
-              <Icon name="shield" size={15} />
-              <span className="hidden sm:inline">{admin ? 'Admin' : 'Student'}</span>
-            </button>
-
             {/* bell */}
             <div className="relative">
               <button className={`${btn} relative text-slate-600`} aria-label={`${unread.length} unread`}
                 aria-expanded={bellOpen} onClick={() => { setBellOpen(b => !b); setProfOpen(false) }}>
                 <Icon name="bell" size={19} />
-                {unread.length > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-5 rounded-full bg-indigo-600 px-1 text-center text-xs font-bold text-white leading-5">{unread.length > 99 ? '99+' : unread.length}</span>}
+                {unread.length > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-5 rounded-full bg-teal-700 px-1 text-center text-xs font-bold text-white leading-5">{unread.length > 99 ? '99+' : unread.length}</span>}
               </button>
               {bellOpen && (
                 <div className={`${card} animate-[fade-in_.15s_ease] absolute right-0 top-full mt-1 w-80 max-h-[70vh] overflow-y-auto shadow-xl`}>
                   <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2">
                     <h2 className="font-semibold">Notifications</h2>
-                    <button className="text-xs font-semibold text-indigo-600 hover:text-indigo-700" onClick={() => { markCat(); setBellOpen(false) }}>Mark all read</button>
+                    <button className="text-xs font-semibold text-teal-700 hover:text-teal-800" onClick={() => { markCat(); setBellOpen(false) }}>Mark all read</button>
                   </div>
                   {unread.length === 0 && <p className="p-6 text-center text-sm text-slate-400">You're all caught up.</p>}
                   {unread.slice(0, 15).map(n => (
@@ -727,21 +1116,46 @@ export default function App() {
               )}
             </div>
 
-            {/* profile */}
+            {/* profile — real user name, role badge, group, logout */}
             <div className="relative">
               <button ref={profTrig} className={`${btn} gap-2`} aria-label="User menu" aria-expanded={profOpen}
                 onClick={() => { setProfOpen(p => !p); setBellOpen(false) }}>
-                <span className="grid size-8 shrink-0 place-items-center rounded-full bg-indigo-100 text-sm font-bold text-indigo-700">{admin ? 'DA' : 'JG'}</span>
+                <span className="grid size-8 shrink-0 place-items-center rounded-full bg-teal-100 text-sm font-bold text-teal-800">
+                  {user.full_name.slice(0, 2).toUpperCase()}
+                </span>
                 <span className="hidden text-left lg:block">
-                  <span className="block text-sm font-semibold">{admin ? 'Dept. Admin' : 'Jay Gavali'}</span>
-                  <span className="block text-xs text-slate-400">{admin ? 'Administrator' : 'BE AI & DS'}</span>
+                  <span className="block text-sm font-semibold">{user.full_name}</span>
+                  <span className="block text-xs text-slate-400">{user.group_name ?? user.role}</span>
                 </span>
               </button>
               {profOpen && (
-                <div ref={profRef} className={`${card} animate-[fade-in_.15s_ease] absolute right-0 top-full mt-1 w-56 p-3 shadow-xl`}>
-                  <p className="font-semibold">{admin ? 'Dept. Admin' : 'Jay Gavali'}</p>
-                  <p className={`mt-0.5 ${mono} text-slate-400`}>{UID.slice(0, 22)}…</p>
-                  <p className="mt-1 text-xs text-slate-400">{health ? '● Backend connected' : '○ No backend'}</p>
+                <div ref={profRef} className={`${card} animate-[fade-in_.15s_ease] absolute right-0 top-full mt-1 w-60 p-3 shadow-xl`}>
+                  <div className="mb-2 flex items-center gap-2">
+                    <span className="grid size-9 place-items-center rounded-full bg-teal-100 text-sm font-bold text-teal-800">
+                      {user.full_name.slice(0, 2).toUpperCase()}
+                    </span>
+                    <div className="min-w-0">
+                      <p className="truncate font-semibold">{user.full_name}</p>
+                      <p className="truncate text-xs text-slate-400">{user.email}</p>
+                    </div>
+                  </div>
+                  <div className="mb-2 flex flex-wrap gap-1.5">
+                    <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${isAdmin ? 'bg-teal-100 text-teal-800' : 'bg-slate-100 text-slate-600'}`}>
+                      {isAdmin ? 'Admin' : 'Student'}
+                    </span>
+                    {user.group_name && (
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">{user.group_name}</span>
+                    )}
+                  </div>
+                  {user.roll_number && <p className="mb-1 text-xs text-slate-400">Roll: {user.roll_number}</p>}
+                  {user.academic_year && <p className="mb-2 text-xs text-slate-400">Year: {user.academic_year}{user.division ? ` / Div ${user.division}` : ''}</p>}
+                  <div className="border-t border-slate-100 pt-2">
+                    <p className="mb-1.5 text-xs text-slate-400">{health ? '● Backend connected' : '○ No backend'}</p>
+                    <button onClick={handleLogout}
+                      className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-rose-600 hover:bg-rose-50">
+                      <Icon name="logout" size={15} /> Sign out
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -755,8 +1169,8 @@ export default function App() {
               <>
                 <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
                   <div>
-                    <p className="mb-1 text-xs font-bold uppercase tracking-widest text-indigo-500">Department Workspace</p>
-                    <h1 className="text-3xl font-extrabold">Welcome back, {admin ? 'Admin' : 'Jay'} 👋</h1>
+                    <p className="mb-1 text-xs font-bold uppercase tracking-widest text-teal-700">Department Workspace</p>
+                    <h1 className="text-3xl font-extrabold">Welcome back, {isAdmin ? user.full_name : user.full_name} 👋</h1>
                     <p className="mt-1 text-sm text-slate-500">Here's what's happening across your department.</p>
                   </div>
                   <span className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-500">
@@ -777,8 +1191,8 @@ export default function App() {
                         </div>
                         <div>
                           <p className="text-xs text-slate-500">{label}</p>
-                          {idx === 3 && admin
-                            ? <button className="text-xl font-extrabold text-indigo-600 hover:underline" onClick={() => go('Admin Review Queue')}>{value}</button>
+                          {idx === 3 && isAdmin
+                            ? <button className="text-xl font-extrabold text-teal-700 hover:underline" onClick={() => go('Admin Review Queue')}>{value}</button>
                             : <p className="text-xl font-extrabold">{value}</p>}
                         </div>
                       </div>
@@ -798,7 +1212,7 @@ export default function App() {
                 {/* category cards */}
                 <div className="mb-3 flex items-center justify-between">
                   <h2 className="text-xl font-extrabold">Notice Categories</h2>
-                  <button className={`${btn} text-indigo-600`} onClick={() => go('All Notices Feed')}>View all <Icon name="arrow" size={14} /></button>
+                  <button className={`${btn} text-teal-700`} onClick={() => go('All Notices Feed')}>View all <Icon name="arrow" size={14} /></button>
                 </div>
 
                 <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -809,16 +1223,19 @@ export default function App() {
                         const cnt = s?.unseen_count ?? 0
                         const tot = s?.total_published ?? 0
                         return (
-                          <article key={c.key} className={`${card} flex flex-col overflow-hidden transition-transform hover:-translate-y-0.5 hover:shadow-md`} style={{ borderTop: `3px solid ${c.color}` }}>
+                          <article key={c.key} className={`${card} flex flex-col overflow-hidden transition-transform hover:-translate-y-0.5 hover:shadow-md`} style={ci === 4 ? { borderTop: `3px solid ${c.color}` } : undefined}>
                             <button className="flex w-full items-start gap-3 p-4 pb-3 text-left" onClick={() => go(`cat-${ci}`)}>
-                              <span className="grid size-10 shrink-0 place-items-center rounded-xl" style={{ color: c.color, background: c.tint }}>
+                              <span className="grid size-10 shrink-0 place-items-center rounded-xl" style={ci === 4 ? { color: c.color, background: c.tint } : { color: '#64748b', background: '#f1f5f9' }}>
                                 <Icon name={c.icon} size={19} />
                               </span>
                               <span className="min-w-0 flex-1">
                                 <span className="flex flex-wrap items-center justify-between gap-1">
-                                  <strong className="text-base">{c.name}</strong>
+                                  <span className="flex items-center gap-1.5">
+                                    <span className="size-2 shrink-0 rounded-full" style={{ background: c.color }} />
+                                    <strong className="text-base">{c.name}</strong>
+                                  </span>
                                   {cnt > 0 && (
-                                    <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-bold" style={{ color: c.color, background: c.tint }}>
+                                    <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-bold text-white" style={{ background: c.color }}>
                                       <span className="relative size-1.5 rounded-full bg-current"><span className="absolute inset-0 animate-ping rounded-full bg-current opacity-75" /></span>
                                       {cnt} New
                                     </span>
@@ -841,7 +1258,7 @@ export default function App() {
                               {!s && <Skeleton cls="h-16 rounded-lg" />}
                             </div>
                             <div className="flex items-center justify-between border-t border-slate-100 px-2">
-                              <button className={`${btn} text-sm`} style={{ color: c.color }} onClick={() => go(`cat-${ci}`)}>Open <Icon name="arrow" size={13} /></button>
+                              <button className={`${btn} text-sm text-teal-700`} onClick={() => go(`cat-${ci}`)}>Open <Icon name="arrow" size={13} /></button>
                               <button className={`${btn} text-slate-400`} aria-label={`Mark ${c.name} read`} onClick={() => markCat(ci)}><Icon name="check" size={16} /></button>
                             </div>
                           </article>
@@ -854,7 +1271,7 @@ export default function App() {
             {/* ══ LISTING ════════════════════════════════════════════════════════ */}
             {isListing && (
               <>
-                <button className={`${btn} -ml-2 mb-3 text-indigo-600`} onClick={() => go('Dashboard')}>
+                <button className={`${btn} -ml-2 mb-3 text-teal-700`} onClick={() => go('Dashboard')}>
                   Dashboard <span className="text-slate-400">/</span> {isSearch ? 'Search' : cat >= 0 ? CATS[cat].name : page}
                 </button>
                 <div className={`${card} mb-4 flex flex-wrap items-center justify-between gap-3 p-5`}
@@ -869,7 +1286,7 @@ export default function App() {
                 <div className="mb-4 flex flex-wrap gap-2">
                   {FILTERS.map(f => (
                     <button key={f} aria-pressed={filter === f} onClick={() => setFilter(f)}
-                      className={`min-h-9 rounded-lg border px-3 text-sm font-semibold transition-colors ${filter === f ? 'border-indigo-200 bg-indigo-50 text-indigo-700' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'}`}>{f}
+                      className={`min-h-9 rounded-lg border px-3 text-sm font-semibold transition-colors ${filter === f ? 'border-slate-900 bg-slate-900 text-white' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'}`}>{f}
                     </button>
                   ))}
                   <select aria-label="Sort" value={sort} onChange={e => setSort(e.target.value as 'newest' | 'confidence')}
@@ -895,10 +1312,10 @@ export default function App() {
                       style={!n.read ? { borderLeft: `4px solid ${CATS[n.ci].color}` } : {}}>
                       <button className="block w-full p-4 pb-2 text-left hover:bg-slate-50/80" onClick={() => openNotice(n)}>
                         <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-                          <Badge ci={1}>{n.source_group ?? 'WhatsApp'}</Badge>
+                          <Badge ci={1}>{groupName(n)}</Badge>
                           <span>{n.sender_name}</span>
                           <time dateTime={n.received_at} className={mono}>{new Date(n.received_at).toLocaleString()}</time>
-                          {!n.read && <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-bold text-indigo-700">NEW</span>}
+                          {!n.read && <span className="rounded-full bg-teal-100 px-2 py-0.5 text-xs font-bold text-teal-800">NEW</span>}
                           {n.is_edited && <span title={n.edited_at ? `Edited ${new Date(n.edited_at).toLocaleString()}` : undefined} className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-500">Edited</span>}
                         </div>
                         <p className="line-clamp-2 text-sm font-medium">{(n.raw_text ?? n.extracted_text ?? '').slice(0, 150) || '(media notice)'}</p>
@@ -908,12 +1325,26 @@ export default function App() {
                       <div className="px-4 pb-3 empty:hidden">
                         <NoticeMedia n={n} full={false}
                           onZoom={n.media_url && mediaKind(n) === 'IMAGE' ? () => setZoomSrc(n.media_url!) : undefined} />
+                        {/* Download link for documents in the list view */}
+                        {n.media_url && ['DOCUMENT', 'VIDEO', 'OTHER'].includes(mediaKind(n)) && (
+                          <a href={n.media_url} download={n.media_filename ?? 'attachment'}
+                            className={`${btn} mt-2 border border-slate-200 bg-white text-teal-700`}>
+                            <Icon name="file" size={14} /> Download {n.media_filename ? `· ${fmt(n.media_size_bytes)}` : ''}
+                          </a>
+                        )}
+                        {/* Collapsible extracted text in the list view */}
+                        {n.extracted_text && (
+                          <details className="mt-2 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-sm">
+                            <summary className="cursor-pointer text-xs font-semibold text-slate-500">AI Extracted Text (OCR / Vision)</summary>
+                            <p className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap text-slate-600">{n.extracted_text}</p>
+                          </details>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 px-4 py-2">
                         <Badge ci={n.ci} />
                         {n.ci2 !== undefined && <Badge ci={n.ci2} />}
                         <span className="ml-auto">
-                          <button className={`${btn} text-xs text-slate-500 hover:text-indigo-600`} aria-pressed={n.saved}
+                          <button className={`${btn} text-xs text-slate-500 hover:text-teal-700`} aria-pressed={n.saved}
                             onClick={() => toggleBm(n.id, n.saved)}>
                             <Icon name="save" size={14} />{n.saved ? 'Saved' : 'Save'}
                           </button>
@@ -929,11 +1360,11 @@ export default function App() {
             )}
 
             {/* ══ ADMIN QUEUE ════════════════════════════════════════════════════ */}
-            {!isListing && admin && page === 'Admin Review Queue' && (
+            {!isListing && isAdmin && page === 'Admin Review Queue' && (
               <>
                 <h1 className="mb-2 text-3xl font-extrabold">Admin Review Queue</h1>
-                <p className="mb-4 rounded-xl border border-indigo-100 bg-indigo-50 px-4 py-3 text-sm text-indigo-800">
-                  Messages below 60% AI confidence and bypassed messages are held here.
+                <p className="mb-4 rounded-xl border border-teal-100 bg-teal-50 px-4 py-3 text-sm text-teal-800">
+                  Messages below 40% AI confidence and bypassed messages are held here.
                 </p>
                 {qErr && <ErrorBanner msg={qErr} onRetry={refreshQueue} />}
 
@@ -943,7 +1374,7 @@ export default function App() {
                     {qLoad && !queueResp && <div className="space-y-2">{Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} cls="h-16 rounded-lg" />)}</div>}
                     {pending.map(n => (
                       <button key={n.id} aria-pressed={reviewItem?.id === n.id}
-                        className={`mt-1.5 flex w-full items-start gap-2 rounded-xl border p-3 text-left text-sm transition-colors ${reviewItem?.id === n.id ? 'border-indigo-200 bg-indigo-50' : 'border-slate-100 hover:bg-slate-50'}`}
+                        className={`mt-1.5 flex w-full items-start gap-2 rounded-xl border p-3 text-left text-sm transition-colors ${reviewItem?.id === n.id ? 'border-slate-400 bg-slate-100' : 'border-slate-100 hover:bg-slate-50'}`}
                         onClick={() => setQueueSel(n.id)}>
                         <span className="min-w-0 flex-1">
                           <strong className="line-clamp-2 font-medium">{(n.raw_text ?? n.extracted_text ?? '(media)').slice(0, 55)}</strong>
@@ -960,7 +1391,7 @@ export default function App() {
                   {reviewItem ? (
                     <section className={`${card} space-y-5 p-5`}>
                       <div>
-                        <p className="mb-1 text-xs font-bold uppercase tracking-widest text-indigo-500">Original Message</p>
+                        <p className="mb-1 text-xs font-bold uppercase tracking-widest text-teal-700">Original Message</p>
                         <p className="mt-2 text-sm leading-relaxed">{reviewItem.raw_text ?? '(no caption)'}</p>
                         {reviewItem.is_edited && <span className="mt-1 inline-block rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-500">Edited</span>}
                         <QuotedReply text={reviewItem.quoted_text} />
@@ -988,7 +1419,7 @@ export default function App() {
                         ) : (
                           <>
                             <p className="mb-3 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-800">
-                              {reviewItem.routing_reason ?? `Top score ${reviewItem.top_confidence.toFixed(1)}% — below 60% threshold.`}
+                              {reviewItem.routing_reason ?? `Top score ${reviewItem.top_confidence.toFixed(1)}% — below 40% threshold.`}
                             </p>
                             <ConfBars probs={reviewItem.model_probabilities} />
                           </>
@@ -1017,11 +1448,16 @@ export default function App() {
               </>
             )}
 
+            {/* ══ GROUP STUDENTS ══════════════════════════════════════════════════ */}
+            {!isListing && isAdmin && page === 'Group Students' && tok && (
+              <StudentsPanel token={tok} user={user} onTell={tell} />
+            )}
+
             {/* ══ REJECTED & ARCHIVED ════════════════════════════════════════════ */}
-            {!isListing && admin && page === 'Rejected & Archived' && (
+            {!isListing && isAdmin && page === 'Rejected & Archived' && (
               <ArchivePanel notices={archived} onRestore={async n => {
                 try {
-                  await reviewNotice(n.id, 'approve', 'admin', [CATS[n.ci].key])
+                  await reviewNotice(n.id, 'approve', user.full_name, [CATS[n.ci].key], tok)
                   tell('Restored & published')
                   refreshArchive(); refreshNotices(); refreshSummary()
                 } catch (e) { tell(e instanceof Error ? e.message : 'Error', true) }
@@ -1029,7 +1465,7 @@ export default function App() {
             )}
 
             {/* ══ ANALYTICS ══════════════════════════════════════════════════════ */}
-            {!isListing && admin && page === 'Routing Analytics' && (
+            {!isListing && isAdmin && page === 'Routing Analytics' && (
               <>
                 <div className="mb-6 flex items-center justify-between">
                   <h1 className="text-3xl font-extrabold">Routing Analytics</h1>
@@ -1059,7 +1495,7 @@ export default function App() {
                     </section>
                     <section className={`${card} p-5`}>
                       <h2 className="mb-2 font-semibold">Today's Activity</h2>
-                      <div className="text-5xl font-extrabold text-indigo-600">{ana.published_today}</div>
+                      <div className="text-5xl font-extrabold text-teal-700">{ana.published_today}</div>
                       <p className="mt-1 text-sm text-slate-500">notices published today</p>
                     </section>
                     <section className={`${card} p-5`}>
@@ -1093,7 +1529,7 @@ export default function App() {
             </div>
             <div className="flex-1 space-y-5 overflow-y-auto p-5">
               <div className="flex flex-wrap items-center gap-2">
-                <Badge ci={1}>{detailItem.source_group ?? 'WhatsApp'}</Badge>
+                <Badge ci={1}>{groupName(detailItem)}</Badge>
                 <span className="text-sm text-slate-500">{detailItem.sender_name}</span>
                 {detailItem.is_edited && (
                   <span title={detailItem.edited_at ? `Edited ${new Date(detailItem.edited_at).toLocaleString()}` : undefined}
@@ -1124,7 +1560,7 @@ export default function App() {
               {detailItem.raw_text && (
                 <p className="whitespace-pre-wrap break-words text-sm leading-7 text-slate-800">
                   {detailItem.raw_text.split(/(https?:\/\/\S+)/g).map((part, i) =>
-                    i % 2 === 1 ? <a key={i} href={part} target="_blank" rel="noreferrer" className="text-indigo-600 underline">{part}</a> : part
+                    i % 2 === 1 ? <a key={i} href={part} target="_blank" rel="noreferrer" className="text-teal-700 underline">{part}</a> : part
                   )}
                 </p>
               )}

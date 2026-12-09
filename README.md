@@ -38,3 +38,4 @@ python train_layoutlm.py      # fine-tune
 python optimize_model.py      # INT8 quantize
 python test_accuracy.py       # verify
 ```
+# NoticeFlow

@@ -8,7 +8,7 @@ Every field maps 1-to-1 onto the live 4-table MySQL schema.
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 
 VALID_MESSAGE_TYPES = [
     "TEXT", "IMAGE", "DOCUMENT", "VIDEO", "AUDIO", "POLL", "MIXED", "OTHER",
@@ -129,3 +129,83 @@ class NoticeListResponse(BaseModel):
     limit:   int
     offset:  int
     notices: List[NoticeResponse]
+
+
+# ===========================================================================
+# AUTH — request / response models
+# ===========================================================================
+class AdminRegisterIn(BaseModel):
+    source_group_id: str  = Field(..., pattern=r"^\d+@g\.us$",
+                                   description="WhatsApp group JID, e.g. 120363412868566160@g.us")
+    group_name:      str  = Field(..., min_length=3, max_length=255)
+    department:      Optional[str] = Field(default=None, max_length=100)
+    email:           EmailStr
+    password:        str  = Field(..., min_length=8, max_length=128)
+    full_name:       str  = Field(..., min_length=2, max_length=150)
+
+
+class StudentRegisterIn(BaseModel):
+    join_code:       str  = Field(..., min_length=4, max_length=24)
+    full_name:       str  = Field(..., min_length=2, max_length=150)
+    roll_number:     Optional[str] = Field(default=None, max_length=50)
+    academic_year:   Optional[str] = Field(default=None, max_length=30)
+    division:        Optional[str] = Field(default=None, max_length=20)
+    email:           EmailStr
+    phone:           Optional[str] = Field(default=None, max_length=20)
+    password:        str  = Field(..., min_length=8, max_length=128)
+
+
+class LoginIn(BaseModel):
+    email:    EmailStr
+    password: str = Field(..., min_length=1)
+
+
+class UserOut(BaseModel):
+    id:              int
+    email:           str
+    full_name:       str
+    role:            str
+    group_id:        int
+    group_name:      Optional[str] = None
+    source_group_id: Optional[str] = None
+    department:      Optional[str] = None
+    join_code:       Optional[str] = None      # only surfaced to ADMINs
+    roll_number:     Optional[str] = None
+    academic_year:   Optional[str] = None
+    division:        Optional[str] = None
+    phone:           Optional[str] = None
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type:   str = "bearer"
+    user:         UserOut
+
+
+class StudentOut(BaseModel):
+    id:            int
+    full_name:     str
+    roll_number:   Optional[str] = None
+    academic_year: Optional[str] = None
+    division:      Optional[str] = None
+    email:         str
+    phone:         Optional[str] = None
+    is_active:     bool
+    created_at:    Optional[datetime] = None
+    last_login_at: Optional[datetime] = None
+
+    model_config = {"from_attributes": True}
+
+
+class StudentListResponse(BaseModel):
+    total:    int
+    students: List["StudentOut"]
+
+
+class StudentStatusPatch(BaseModel):
+    is_active: bool
+
+
+class RotateCodeOut(BaseModel):
+    join_code:  str
+    group_name: str

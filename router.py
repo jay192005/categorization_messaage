@@ -13,6 +13,7 @@ No DB access here — all persistence is in main.py.
 """
 
 import os
+import re
 from typing import Any, Dict, Optional
 
 from classifier import classifier, evaluate_routing
@@ -159,6 +160,39 @@ def _is_generic_filename(fname: Optional[str]) -> bool:
                     "download", "new document", "unknown"}
 
 
+def _clean_filename(fname: Optional[str]) -> str:
+    """
+    Converts a filename into classifier-friendly words.
+    MahaDBT_Scholarship_Circular_2026.pdf → MahaDBT Scholarship Circular 2026
+    Returns empty string for generic/missing filenames.
+    """
+    if not fname or _is_generic_filename(fname):
+        return ""
+    stem = os.path.splitext(fname)[0]
+    # Replace separators with spaces
+    stem = re.sub(r"[_\-.]", " ", stem)
+    # Insert space between CamelCase boundaries
+    stem = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", stem)
+    # Insert space between letters and digits
+    stem = re.sub(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ", stem)
+    return re.sub(r"\s+", " ", stem).strip()
+
+
+def _fuse(*parts: Optional[str]) -> str:
+    """
+    Combines caption + filename + extracted_text into a single classifier input.
+    Skips None/empty parts, deduplicates repeated content.
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in parts:
+        s = (p or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return " ".join(out).strip()
+
+
 # ---------------------------------------------------------------------------
 # Main async router entry point
 # ---------------------------------------------------------------------------
@@ -171,104 +205,106 @@ async def route(
     media_mime_type:  Optional[str],
     media_filename:   Optional[str],
     media_size_bytes: Optional[int],
-    bypass_reason:    Optional[str],     # set by Node.js firewall (R2/R5)
-    loop_executor,                        # asyncio executor for blocking work
+    bypass_reason:    Optional[str],
+    loop_executor,
 ) -> RouterResult:
     """
-    Full router matrix — synchronously dispatches extraction + classification
-    via the loop executor so the event loop is never blocked.
+    Full router matrix.
+
+    Classifier input is always built by fusing three pieces:
+      1. WhatsApp caption (raw_text) + quoted_text
+      2. Cleaned filename  (MahaDBT_Scholarship_2026.pdf → MahaDBT Scholarship 2026)
+      3. Extracted content (PyMuPDF / RapidOCR / Office parser)
+
+    All three are combined via _fuse() before the semantic vector is computed.
     """
     import asyncio
 
     cap    = clean_plain_text(caption or "")
     quoted = clean_plain_text(quoted_text or "")
-    context = f"{quoted} {cap}".strip() if quoted else cap
+    # context = caption + quoted reply
+    context  = f"{quoted} {cap}".strip() if quoted else cap
+    fname    = _clean_filename(media_filename)   # cleaned filename words
 
     has_text  = bool(context)
     has_media = bool(media_path and os.path.exists(media_path))
     mime      = (media_mime_type or "").lower().split(";")[0].strip()
-    wa_lower  = (wa_type or "").lower()   # canonical lowercase for type checks
+    wa_lower  = (wa_type or "").lower()
 
-    msg_type  = _effective_msg_type(wa_type, mime, has_media, has_text)
+    msg_type = _effective_msg_type(wa_type, mime, has_media, has_text)
 
-    # ── Node.js firewall already bypassed this ────────────────────────────
+    # ── Node.js firewall bypassed (audio / oversized / blocked ext) ──────
     if bypass_reason:
-        if context:
-            r = _classify(context, msg_type)
+        combined = _fuse(context, fname)
+        if combined:
+            r = _classify(combined, msg_type)
             r["routing"]["reason"] = bypass_reason + " | " + r["routing"]["reason"]
             return r
         return _bypass(msg_type, bypass_reason)
 
-    # ── Audio / Voice notes (before empty guard — may have no media_path) ─
+    # ── Audio / Voice notes ───────────────────────────────────────────────
     if msg_type == "AUDIO" or wa_lower in ("audio", "ptt") or mime.startswith("audio/"):
         return _bypass("AUDIO", "Audio/voice note — no readable content")
 
-    # ── Empty: nothing to process ─────────────────────────────────────────
+    # ── Empty ─────────────────────────────────────────────────────────────
     if not has_text and not has_media:
         return _bypass("TEXT", "Empty message — no text or media")
 
     # ── POLL / Scheduled Event ────────────────────────────────────────────
     if msg_type == "POLL" or wa_lower in ("poll_creation", "poll", "scheduled_event_creation"):
-        if not context:
+        combined = _fuse(context, fname)
+        if not combined:
             return _bypass("POLL", "Poll with no readable title or options")
-        return _classify(context, "POLL")
+        return _classify(combined, "POLL")
 
     # ── Video with caption ────────────────────────────────────────────────
-    if wa_lower in ("video",) or (msg_type == "VIDEO" and not context):
-        if context:
-            return _classify(context, "MIXED", model_used="SEMANTIC_TEXT")
+    if wa_lower == "video" or (msg_type == "VIDEO" and not context):
+        combined = _fuse(context, fname)
+        if combined:
+            return _classify(combined, "MIXED", model_used="SEMANTIC_TEXT")
         return _bypass("VIDEO", "Video without caption — no text to classify")
-
-    # ── Audio / Voice notes (also checked early above — this handles MIXED audio)
-    # This block is now only reached if bypass_reason was set for audio
 
     # ── Contact / Location ────────────────────────────────────────────────
     if wa_lower in ("vcard", "multi_vcard", "location"):
-        if context:
-            return _classify(context, "OTHER", model_used="SEMANTIC_TEXT")
+        combined = _fuse(context, fname)
+        if combined:
+            return _classify(combined, "OTHER", model_used="SEMANTIC_TEXT")
         return _bypass("OTHER", "Contact/location without meaningful text")
 
-    # ── TEXT only ─────────────────────────────────────────────────────────
+    # ── TEXT only (no media) ──────────────────────────────────────────────
     if has_text and not has_media:
         return _classify(context, "TEXT")
 
-    # ── MEDIA only or MIXED (most cases below) ────────────────────────────
+    # ── MEDIA paths below ─────────────────────────────────────────────────
 
-    # Code files — NEVER extract syntax
+    # Code files — never extract syntax; use caption + filename only
     if _is_code(media_path, mime):
-        # Build classification context from caption + cleaned filename only
-        fname_text = ""
-        if media_filename:
-            fname_text = os.path.splitext(media_filename)[0].replace("_", " ").replace("-", " ")
-        clue = f"{context} {fname_text}".strip()
-
-        if not clue or _is_generic_filename(media_filename):
+        combined = _fuse(context, fname)
+        if not combined:
             return _bypass("DOCUMENT", "Code file without meaningful caption or filename")
-        return _classify(clue, "DOCUMENT" if not context else "MIXED",
-                         model_used="SEMANTIC_TEXT")
+        final_type = "MIXED" if context else "DOCUMENT"
+        return _classify(combined, final_type, model_used="SEMANTIC_TEXT")
 
-    # Archive files — safe namelist only
+    # Archive files — safe namelist only, never extract to disk
     if _is_archive(media_path, mime):
-        # Extraction uses zip.namelist() / tarfile — no disk extraction
-        ext_result = await asyncio.get_event_loop().run_in_executor(
+        ext_result    = await asyncio.get_event_loop().run_in_executor(
             loop_executor, extract_media_text, media_path, mime)
         archive_clues = ext_result["extracted_text"]
-        clue = f"{context} {archive_clues}".strip()
-
-        if not clue or _is_generic_filename(media_filename):
+        combined      = _fuse(context, fname, archive_clues)
+        if not combined:
             return _bypass("DOCUMENT", "Archive with no caption or meaningful filenames")
-        return _classify(clue, "DOCUMENT" if not context else "MIXED",
-                         model_used="SEMANTIC_TEXT")
+        final_type = "MIXED" if context else "DOCUMENT"
+        return _classify(combined, final_type, model_used="SEMANTIC_TEXT")
 
-    # All other media: run full extraction
+    # All other media: full extraction
     try:
         ext_result = await asyncio.get_event_loop().run_in_executor(
             loop_executor, extract_media_text, media_path, mime)
     except Exception as e:
-        # Encrypted / corrupted file — catch gracefully, never HTTP 500
         print(f"⚠️  Extraction exception: {e}")
-        if context:
-            r = _classify(context, "DOCUMENT")
+        combined = _fuse(context, fname)
+        if combined:
+            r = _classify(combined, "DOCUMENT")
             r["routing"]["reason"] = f"Encrypted or unreadable attachment | {r['routing']['reason']}"
             return r
         return _bypass("DOCUMENT", "Encrypted or unreadable attachment")
@@ -277,38 +313,41 @@ async def route(
     engine    = ext_result["engine"]
     readable  = ext_result["readable"]
 
-    # ── IMAGE only ────────────────────────────────────────────────────────
+    # ── IMAGE only (no caption) ───────────────────────────────────────────
     if msg_type == "IMAGE" and not has_text:
         if not readable:
             return _bypass("IMAGE", "Unreadable or text-free image")
-        return _classify(extracted, "IMAGE",
+        combined = _fuse(fname, extracted)
+        return _classify(combined, "IMAGE",
                          extracted_text=extracted,
                          model_used="OCR_PIPELINE")
 
     # ── IMAGE + Caption (MIXED) ───────────────────────────────────────────
     if msg_type in ("IMAGE", "MIXED") and has_text:
         if readable:
-            fused = f"{context} {extracted}".strip()
-            return _classify(fused, "MIXED",
+            combined = _fuse(context, fname, extracted)
+            return _classify(combined, "MIXED",
                              extracted_text=extracted,
                              model_used="HYBRID")
-        # OCR failed — classify caption only
-        r = _classify(context, "MIXED", model_used="HYBRID")
+        # OCR failed — classify caption + filename only
+        combined = _fuse(context, fname)
+        r = _classify(combined, "MIXED", model_used="HYBRID")
         r["extracted_text"] = None
         return r
 
     # ── DOCUMENT (PDF / Office / text / etc.) ────────────────────────────
     if readable:
-        fused     = f"{context} {extracted}".strip() if context else extracted
-        used      = "HYBRID" if context else "SEMANTIC_TEXT"
+        combined   = _fuse(context, fname, extracted)
+        used       = "HYBRID" if context else "SEMANTIC_TEXT"
         final_type = "MIXED" if context else "DOCUMENT"
-        return _classify(fused, final_type,
+        return _classify(combined, final_type,
                          extracted_text=extracted,
                          model_used=used)
 
-    # Document unreadable — fall back to caption if available
-    if context:
-        r = _classify(context, "DOCUMENT")
+    # Document unreadable — fall back to caption + filename
+    combined = _fuse(context, fname)
+    if combined:
+        r = _classify(combined, "DOCUMENT")
         r["routing"]["reason"] = (
             f"Could not extract text from {engine or 'attachment'} | "
             + r["routing"]["reason"]

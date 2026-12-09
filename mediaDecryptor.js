@@ -46,6 +46,12 @@ const MIME_EXT = {
     'image/webp':     'webp',
     'image/gif':      'gif',
     'application/pdf': 'pdf',
+    'audio/ogg':      'ogg',   // WhatsApp voice notes (opus)
+    'audio/mpeg':     'mp3',
+    'audio/mp4':      'm4a',
+    'audio/aac':      'aac',
+    'audio/amr':      'amr',
+    'audio/wav':      'wav',
 };
 
 /**
@@ -143,8 +149,9 @@ async function decryptWhatsAppMedia(info) {
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     console.log(`  [Decrypt] Decrypted ${decrypted.length} bytes`);
 
-    // 5. Save to output dir
-    const ext       = MIME_EXT[mimetype] || 'bin';
+    // 5. Save to output dir — normalize mime (strip '; codecs=opus' etc.)
+    const mimeKey = (mimetype || '').split(';')[0].trim().toLowerCase();
+    const ext     = MIME_EXT[mimeKey] || 'bin';
     const safeName  = (messageId || Date.now().toString()).replace(/[^a-zA-Z0-9_-]/g, '_');
     const filePath  = path.join(outputDir, `${safeName}.${ext}`);
     fs.mkdirSync(outputDir, { recursive: true });

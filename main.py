@@ -6,16 +6,23 @@ Endpoints
   POST  /classify_multipart             Multipart binary upload → router → MySQL
   POST  /categorize                     Standalone semantic text test (no DB)
   GET   /health                         MySQL + tables + loaded models
-  GET   /categories/summary             Per-category published/unseen counts
-  GET   /notices                        Filterable paginated feed
-  GET   /notices/search                 FULLTEXT search
+  GET   /categories/summary             Per-category published/unseen counts (JWT-scoped)
+  GET   /notices                        Filterable paginated feed (JWT-scoped)
+  GET   /notices/search                 FULLTEXT search (JWT-scoped)
   POST  /notices/{id}/read              Upsert user_notice_states.is_read
   POST  /notices/mark-all-read          Mark all PUBLISHED read for a user
   POST  /notices/{id}/bookmark          Toggle bookmark
   PATCH /notices/revoke                 Archive by whatsapp_message_id (revoke)
   PATCH /notices/edit                   Update raw_text, re-classify, is_edited=True
-  GET   /admin/queue                    PENDING_REVIEW notices
+  GET   /admin/queue                    PENDING_REVIEW notices (admin JWT, group-scoped)
+  GET   /admin/students                 Student list with search/filter (admin JWT)
+  PATCH /admin/students/{id}/status     Enable / disable a student account
+  POST  /admin/group/rotate-code        Generate a new join_code
   PATCH /admin/notices/{id}/review      Approve / Reject / Archive + category override
+  POST  /auth/admin/register            One-time admin setup (X-Registration-Key)
+  POST  /auth/student/signup            Public student self-registration (join_code)
+  POST  /auth/login                     Email+password → JWT
+  GET   /auth/me                        Current user profile from JWT
 
 model_used DB ENUM values:
   SEMANTIC_TEXT  — text classified by FastEmbed+LogReg
@@ -27,6 +34,7 @@ model_used DB ENUM values:
 
 import asyncio
 import os
+import secrets
 import shutil
 import tempfile
 import traceback
@@ -46,14 +54,23 @@ from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from auth import (
+    create_token, generate_join_code, hash_password,
+    optional_user, require_admin, verify_password,
+)
 from classifier import classifier, evaluate_routing
 from database import AsyncSessionLocal, Base, engine, get_db
 from extractor import clean_plain_text
-from models import VALID_MESSAGE_TYPES, Category, Notice, NoticeCategory, UserNoticeState
+from models import (
+    VALID_MESSAGE_TYPES, Category, Notice, NoticeCategory, UserNoticeState,
+    User, WhatsAppGroup,
+)
 from router import route as router_route
 from schemas import (
-    CategorySummaryOut, CategoryTagOut, MessagePayload,
-    NoticeListResponse, NoticeResponse, ReviewRequest, TextPayload,
+    AdminRegisterIn, CategorySummaryOut, CategoryTagOut, LoginIn,
+    MessagePayload, NoticeListResponse, NoticeResponse, ReviewRequest,
+    RotateCodeOut, StudentListResponse, StudentRegisterIn, StudentStatusPatch,
+    TextPayload, TokenOut, UserOut,
 )
 
 # ---------------------------------------------------------------------------
@@ -67,6 +84,8 @@ _VALID_MSG_SET    = set(VALID_MESSAGE_TYPES)
 
 # Optional admin key (X-Admin-Key header). Unset = open access.
 ADMIN_KEY = os.getenv("ADMIN_KEY")
+# One-time key guarding the Admin Setup route (X-Registration-Key header).
+ADMIN_REG_KEY = os.getenv("ADMIN_REGISTRATION_KEY", "")
 
 # In-memory bot heartbeat store (POST /api/bot/heartbeat)
 _bot_heartbeat: Dict[str, Any] = {"ts": None, "payload": {}}
@@ -91,11 +110,6 @@ app.add_middleware(
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")
 
-
-async def _admin_guard(x_admin_key: Optional[str] = Header(None)):
-    """Optional X-Admin-Key check — active only when ADMIN_KEY env is set."""
-    if ADMIN_KEY and x_admin_key != ADMIN_KEY:
-        raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key")
 
 _cat_id_cache: Dict[str, int] = {}
 
@@ -400,10 +414,25 @@ async def health(db: AsyncSession = Depends(get_db)):
 # ===========================================================================
 @app.get("/categories/summary")
 async def categories_summary(
-    user_id: str = Query(..., max_length=100),
+    user_id: Optional[str] = Query(default=None, max_length=100),
+    current_user: Optional[User] = Depends(optional_user),
     db: AsyncSession = Depends(get_db),
 ):
-    sql = text("""
+    # JWT user: user_id from token, scope to their group
+    sgid = None
+    if current_user is not None:
+        user_id = str(current_user.id)
+        sgid = current_user.group.source_group_id
+    if not user_id:
+        raise HTTPException(status_code=400,
+                            detail="user_id required (or authenticate with Bearer token)")
+
+    scope  = "AND n.source_group_id = :sgid" if sgid else ""
+    params = {"uid": user_id}
+    if sgid:
+        params["sgid"] = sgid
+
+    sql = text(f"""
         SELECT c.id, c.name, c.description,
                COUNT(n.id) AS total_published,
                COALESCE(SUM(CASE
@@ -413,23 +442,23 @@ async def categories_summary(
                    ) THEN 1 ELSE 0 END), 0) AS unseen_count
         FROM categories c
         LEFT JOIN notice_categories nc ON nc.category_id = c.id
-        LEFT JOIN notices n ON n.id = nc.notice_id AND n.status = 'PUBLISHED'
+        LEFT JOIN notices n ON n.id = nc.notice_id AND n.status = 'PUBLISHED' {scope}
         WHERE c.is_active = 1
         GROUP BY c.id, c.name, c.description
         ORDER BY c.id
     """)
-    rows = (await db.execute(sql, {"uid": user_id})).fetchall()
+    rows = (await db.execute(sql, params)).fetchall()
 
     # previews: 3 latest published notices per category
-    previews_sql = text("""
+    previews_sql = text(f"""
         SELECT nc.category_id AS cid, n.id, n.raw_text, n.received_at,
                n.message_type, n.media_path
         FROM notice_categories nc
         JOIN notices n ON n.id = nc.notice_id
-        WHERE n.status = 'PUBLISHED'
+        WHERE n.status = 'PUBLISHED' {scope}
         ORDER BY n.received_at DESC
     """)
-    preview_rows = (await db.execute(previews_sql)).fetchall()
+    preview_rows = (await db.execute(previews_sql, params)).fetchall()
     by_cat: Dict[int, list] = {}
     for r in preview_rows:
         cid, nid, raw, recv, mtype, mpath = r
@@ -454,6 +483,7 @@ async def categories_summary(
 @app.get("/notices", response_model=NoticeListResponse)
 async def get_notices(
     db:              AsyncSession   = Depends(get_db),
+    current_user:    Optional[User] = Depends(optional_user),
     category:        Optional[str]  = Query(default=None),
     message_type:    Optional[str]  = Query(default=None),
     status:          Optional[str]  = Query(default=None,
@@ -467,12 +497,19 @@ async def get_notices(
     limit:           int            = Query(default=50, ge=1, le=200),
     offset:          int            = Query(default=0, ge=0),
 ):
+    # JWT user: user_id comes from the token, not the query string
+    if current_user is not None:
+        user_id = str(current_user.id)
+
     stmt = select(Notice)
     if status:
         stmt = stmt.where(Notice.status == status)
     else:
         # default feed: published notices only (pending lives in the admin queue)
         stmt = stmt.where(Notice.status == "PUBLISHED")
+    # Group scoping — JWT users only see their own group's notices
+    if current_user is not None:
+        stmt = stmt.where(Notice.source_group_id == current_user.group.source_group_id)
     if message_type:
         mt = message_type.upper()
         if mt not in _VALID_MSG_SET:
@@ -522,34 +559,43 @@ async def get_notices(
 # ===========================================================================
 @app.get("/notices/search", response_model=NoticeListResponse)
 async def search_notices(
-    q:       str           = Query(..., min_length=1, max_length=255),
-    user_id: Optional[str] = Query(default=None, max_length=100),
-    limit:   int           = Query(default=50, ge=1, le=200),
-    offset:  int           = Query(default=0, ge=0),
-    db:      AsyncSession  = Depends(get_db),
+    q:       str            = Query(..., min_length=1, max_length=255),
+    current_user: Optional[User] = Depends(optional_user),
+    user_id: Optional[str]  = Query(default=None, max_length=100),
+    limit:   int             = Query(default=50, ge=1, le=200),
+    offset:  int             = Query(default=0, ge=0),
+    db:      AsyncSession    = Depends(get_db),
 ):
     q = q.strip()
     if not q:
         raise HTTPException(400, "Query cannot be empty.")
 
+    # JWT user: user_id from token, scope to their group
+    scope = ""
+    if current_user is not None:
+        user_id = str(current_user.id)
+        scope = "AND source_group_id = :sgid"
+
     if len(q) >= 3:
-        msql = text("""SELECT id FROM notices
+        msql = text(f"""SELECT id FROM notices
                        WHERE MATCH(raw_text, extracted_text, sender_name, source_group)
-                             AGAINST (:q IN NATURAL LANGUAGE MODE)
+                             AGAINST (:q IN NATURAL LANGUAGE MODE) {scope}
                        ORDER BY received_at DESC LIMIT :lim OFFSET :off""")
-        csql = text("""SELECT COUNT(*) FROM notices
+        csql = text(f"""SELECT COUNT(*) FROM notices
                        WHERE MATCH(raw_text, extracted_text, sender_name, source_group)
-                             AGAINST (:q IN NATURAL LANGUAGE MODE)""")
+                             AGAINST (:q IN NATURAL LANGUAGE MODE) {scope}""")
         params = {"q": q, "lim": limit, "off": offset}
     else:
-        msql = text("""SELECT id FROM notices
+        msql = text(f"""SELECT id FROM notices
                        WHERE raw_text LIKE :p OR extracted_text LIKE :p
-                          OR sender_name LIKE :p OR source_group LIKE :p
+                          OR sender_name LIKE :p OR source_group LIKE :p {scope}
                        ORDER BY received_at DESC LIMIT :lim OFFSET :off""")
-        csql = text("""SELECT COUNT(*) FROM notices
+        csql = text(f"""SELECT COUNT(*) FROM notices
                        WHERE raw_text LIKE :p OR extracted_text LIKE :p
-                          OR sender_name LIKE :p OR source_group LIKE :p""")
+                          OR sender_name LIKE :p OR source_group LIKE :p {scope}""")
         params = {"p": f"%{q}%", "lim": limit, "off": offset}
+    if current_user is not None:
+        params["sgid"] = current_user.group.source_group_id
 
     total = (await db.execute(csql, params)).scalar_one()
     ids   = [r[0] for r in (await db.execute(msql, params)).fetchall()]
@@ -763,18 +809,115 @@ async def edit_notice(request: Request, db: AsyncSession = Depends(get_db)):
     }
 
 
+@app.get("/admin/students", response_model=StudentListResponse)
+async def list_students(
+    db:            AsyncSession = Depends(get_db),
+    current_admin: Optional[User] = Depends(require_admin),
+    search:        Optional[str] = Query(default=None, max_length=100,
+                                         description="Filter by name, email or roll number"),
+    academic_year: Optional[str] = Query(default=None, max_length=30),
+    division:      Optional[str] = Query(default=None, max_length=20),
+    is_active:     Optional[bool] = Query(default=None),
+):
+    """Admin-only: list students in the admin's group with optional filters."""
+    if current_admin is None:
+        raise HTTPException(status_code=403, detail="Admin JWT required for student directory")
+    stmt = select(User).where(
+        User.group_id == current_admin.group_id,
+        User.role     == "STUDENT",
+    )
+    if search:
+        like = f"%{search}%"
+        stmt = stmt.where(
+            or_(User.full_name.ilike(like),
+                User.email.ilike(like),
+                User.roll_number.ilike(like))
+        )
+    if academic_year:
+        stmt = stmt.where(User.academic_year == academic_year)
+    if division:
+        stmt = stmt.where(User.division == division)
+    if is_active is not None:
+        stmt = stmt.where(User.is_active == is_active)
+    stmt = stmt.order_by(User.full_name)
+    rows = (await db.execute(stmt)).scalars().all()
+    from schemas import StudentOut, StudentListResponse
+    return StudentListResponse(
+        total=len(rows),
+        students=[StudentOut.model_validate(u) for u in rows],
+    )
+
+
+@app.patch("/admin/students/{student_id}/status")
+async def update_student_status(
+    student_id:    int,
+    body:          StudentStatusPatch,
+    db:            AsyncSession = Depends(get_db),
+    current_admin: Optional[User] = Depends(require_admin),
+):
+    """Admin-only: enable or disable a student account in the admin's group."""
+    if current_admin is None:
+        raise HTTPException(status_code=403, detail="Admin JWT required")
+    student = (await db.execute(
+        select(User).where(User.id == student_id, User.role == "STUDENT")
+    )).scalar_one_or_none()
+    if student is None:
+        raise HTTPException(status_code=404, detail="Student not found")
+    if student.group_id != current_admin.group_id:
+        raise HTTPException(status_code=403, detail="Student belongs to a different group")
+    student.is_active = body.is_active
+    await db.commit()
+    action = "enabled" if body.is_active else "disabled"
+    print(f"{'✅' if body.is_active else '🔒'} STUDENT {action}  "
+          f"id={student.id} email={student.email} by admin={current_admin.email}")
+    return {"status": action, "student_id": student_id, "is_active": body.is_active}
+
+
+@app.post("/admin/group/rotate-code", response_model=RotateCodeOut)
+async def rotate_join_code(
+    db:            AsyncSession = Depends(get_db),
+    current_admin: Optional[User] = Depends(require_admin),
+):
+    """Admin-only: generate a new join_code for the group, invalidating the old one."""
+    if current_admin is None:
+        raise HTTPException(status_code=403, detail="Admin JWT required")
+    group = current_admin.group
+    for _ in range(5):
+        new_code = generate_join_code(group.department or group.group_name)
+        if new_code == group.join_code:
+            continue
+        group.join_code = new_code
+        try:
+            await db.flush()
+            break
+        except IntegrityError:
+            await db.rollback()
+            new_code = None
+    else:
+        raise HTTPException(status_code=500, detail="Could not generate a unique join code")
+    await db.commit()
+    print(f"🔄 JOIN CODE ROTATED  group={group.group_name} new_code={group.join_code}"
+          f" by admin={current_admin.email}")
+    from schemas import RotateCodeOut
+    return RotateCodeOut(join_code=group.join_code, group_name=group.group_name)
+
+
 # ===========================================================================
 # GET /admin/queue
 # ===========================================================================
 @app.get("/admin/queue", response_model=NoticeListResponse)
 async def admin_queue(
     db:     AsyncSession = Depends(get_db),
-    _:      None         = Depends(_admin_guard),
+    admin:  Optional[User] = Depends(require_admin),
     limit:  int          = Query(default=50, ge=1, le=200),
     offset: int          = Query(default=0, ge=0),
 ):
+    # Group scoping: a JWT admin only sees their own group's pending notices
+    sgid = admin.group.source_group_id if admin is not None else None
     stmt  = select(Notice).where(Notice.status == "PENDING_REVIEW").order_by(
         Notice.received_at.desc())
+    if sgid:
+        stmt = stmt.where(Notice.source_group_id == sgid)
     total = (await db.execute(
         select(func.count()).select_from(stmt.subquery()))).scalar_one()
     rows  = (await db.execute(stmt.offset(offset).limit(limit))).scalars().all()
@@ -788,13 +931,17 @@ async def admin_queue(
 @app.patch("/admin/notices/{notice_id}/review")
 async def admin_review(
     notice_id: int, body: ReviewRequest, db: AsyncSession = Depends(get_db),
-    _: None = Depends(_admin_guard),
+    admin: Optional[User] = Depends(require_admin),
 ):
     n = (await db.execute(select(Notice).where(Notice.id == notice_id))).scalar_one_or_none()
     if not n:
         raise HTTPException(404, "Notice not found")
 
-    n.reviewed_by = body.reviewed_by
+    # Group ownership: a JWT admin may only review their own group's notices
+    if admin is not None and n.source_group_id != admin.group.source_group_id:
+        raise HTTPException(403, "This notice belongs to a different group")
+
+    n.reviewed_by = (admin.full_name if admin is not None else None) or body.reviewed_by
     n.reviewed_at = datetime.utcnow()
     if   body.action == "approve": n.status = "PUBLISHED"
     elif body.action == "reject":  n.status = "REJECTED"
@@ -821,7 +968,7 @@ async def admin_review(
 @app.get("/api/admin/notices", response_model=NoticeListResponse)
 async def admin_notices(
     db:     AsyncSession = Depends(get_db),
-    _:      None         = Depends(_admin_guard),
+    admin:  Optional[User] = Depends(require_admin),
     status: str          = Query(default="REJECTED,ARCHIVED"),
     limit:  int          = Query(default=50, ge=1, le=200),
     offset: int         = Query(default=0, ge=0),
@@ -835,6 +982,9 @@ async def admin_notices(
     stmt = (select(Notice)
             .where(Notice.status.in_(statuses))
             .order_by(Notice.received_at.desc()))
+    # Group scoping — admin only sees their own group's archive
+    if admin is not None:
+        stmt = stmt.where(Notice.source_group_id == admin.group.source_group_id)
     total = (await db.execute(
         select(func.count()).select_from(stmt.subquery()))).scalar_one()
     rows  = (await db.execute(stmt.offset(offset).limit(limit))).scalars().all()
@@ -848,47 +998,56 @@ async def admin_notices(
 @app.get("/api/admin/analytics")
 async def admin_analytics(
     db: AsyncSession = Depends(get_db),
-    _: None = Depends(_admin_guard),
+    admin: Optional[User] = Depends(require_admin),
 ):
+    # Group scoping — admin sees only their own group's metrics
+    scope = []
+    if admin is not None:
+        sgid = admin.group.source_group_id
+        scope = [Notice.source_group_id == sgid]
+
     # total
     total = (await db.execute(
-        select(func.count()).select_from(Notice))).scalar_one()
+        select(func.count()).select_from(Notice).where(*scope))).scalar_one()
 
     # by category (published)
-    by_cat = dict((await db.execute(text("""
+    cat_scope = "AND n.source_group_id = :sgid" if scope else ""
+    cat_params = {"sgid": sgid} if scope else {}
+    by_cat = dict((await db.execute(text(f"""
         SELECT c.name, COUNT(nc.notice_id) AS cnt
         FROM categories c
         LEFT JOIN notice_categories nc ON nc.category_id = c.id
-        LEFT JOIN notices n ON n.id = nc.notice_id AND n.status = 'PUBLISHED'
+        LEFT JOIN notices n ON n.id = nc.notice_id AND n.status = 'PUBLISHED' {cat_scope}
         WHERE c.is_active = 1
         GROUP BY c.name
-    """))).fetchall())
+    """), cat_params)).fetchall())
 
     # by model pipeline
-    by_pipe_rows = (await db.execute(
-        select(Notice.model_used, func.count())
-        .group_by(Notice.model_used))).fetchall()
+    q = select(Notice.model_used, func.count()).group_by(Notice.model_used)
+    if scope:
+        q = q.where(*scope)
+    by_pipe_rows = (await db.execute(q)).fetchall()
     by_pipeline = {str(k): int(v) for k, v in by_pipe_rows}
 
     # auto-published (AI routing decided)
-    auto_pub = (await db.execute(
-        select(func.count()).select_from(Notice).where(
-            Notice.status == "PUBLISHED",
-            Notice.routing_action.in_(["AUTO_PUBLISH", "AUTO_PUBLISH_DUAL"]),
-        ))).scalar_one()
+    q = (select(func.count()).select_from(Notice).where(
+        Notice.status == "PUBLISHED",
+        Notice.routing_action.in_(["AUTO_PUBLISH", "AUTO_PUBLISH_DUAL"]),
+        *scope))
+    auto_pub = (await db.execute(q)).scalar_one()
 
     # admin reviewed
-    admin_rev = (await db.execute(
-        select(func.count()).select_from(Notice).where(
-            Notice.reviewed_by.isnot(None)))).scalar_one()
+    q = select(func.count()).select_from(Notice).where(
+        Notice.reviewed_by.isnot(None), *scope)
+    admin_rev = (await db.execute(q)).scalar_one()
 
     # published today
     today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-    pub_today = (await db.execute(
-        select(func.count()).select_from(Notice).where(
-            Notice.status == "PUBLISHED",
-            Notice.received_at >= today_start,
-        ))).scalar_one()
+    q = (select(func.count()).select_from(Notice).where(
+        Notice.status == "PUBLISHED",
+        Notice.received_at >= today_start,
+        *scope))
+    pub_today = (await db.execute(q)).scalar_one()
 
     return {
         "by_category":     {k: int(v) for k, v in by_cat.items()},
@@ -912,6 +1071,142 @@ async def bot_heartbeat(request: Request):
     _bot_heartbeat["ts"]      = datetime.utcnow()
     _bot_heartbeat["payload"] = payload
     return {"status": "ok", "received_at": _bot_heartbeat["ts"].isoformat()}
+
+
+# ===========================================================================
+# AUTH — admin setup, student signup, login, me, student directory
+# ===========================================================================
+def _user_out(u: User, include_join_code: bool = False) -> UserOut:
+    g = u.group
+    return UserOut(
+        id=u.id, email=u.email, full_name=u.full_name, role=u.role,
+        group_id=u.group_id, group_name=g.group_name if g else None,
+        source_group_id=g.source_group_id if g else None,
+        department=g.department if g else None,
+        join_code=g.join_code if (g and include_join_code) else None,
+        roll_number=u.roll_number, academic_year=u.academic_year,
+        division=u.division, phone=u.phone,
+    )
+
+
+@app.post("/auth/admin/register", response_model=TokenOut)
+async def admin_register(
+    payload: AdminRegisterIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """One-time Admin Setup — protected by X-Registration-Key.
+    Creates the whatsapp_groups row (with a generated join code) and the
+    group's single ADMIN account. A second admin for the same group is
+    rejected by MySQL's uq_one_admin_per_group."""
+    key = request.headers.get("x-registration-key", "")
+    if not ADMIN_REG_KEY or not secrets.compare_digest(key, ADMIN_REG_KEY):
+        raise HTTPException(status_code=401,
+                            detail="Invalid or missing X-Registration-Key")
+
+    existing = (await db.execute(select(WhatsAppGroup).where(
+        WhatsAppGroup.source_group_id == payload.source_group_id
+    ))).scalar_one_or_none()
+    if existing:
+        raise HTTPException(status_code=409,
+                            detail=f"Group already registered (join code {existing.join_code})")
+
+    prefix = payload.department or payload.group_name
+    group = None
+    for _ in range(5):                      # retry on join-code collision
+        group = WhatsAppGroup(
+            source_group_id=payload.source_group_id,
+            group_name=payload.group_name,
+            department=payload.department,
+            join_code=generate_join_code(prefix),
+        )
+        db.add(group)
+        try:
+            await db.flush()
+            break
+        except IntegrityError:
+            await db.rollback()
+            group = None
+    if group is None:
+        raise HTTPException(status_code=500, detail="Could not allocate a join code")
+
+    admin = User(
+        group_id=group.id, role="ADMIN",
+        email=payload.email, password_hash=hash_password(payload.password),
+        full_name=payload.full_name,
+    )
+    db.add(admin)
+    try:
+        await db.flush()
+    except IntegrityError as e:
+        await db.rollback()
+        if e.orig and e.orig.args and e.orig.args[0] == 1062:
+            raise HTTPException(status_code=409,
+                                detail="This group already has an admin, or the email is taken")
+        raise
+
+    await db.commit()
+    print(f"✅ ADMIN REGISTERED  group={group.group_name} ({group.source_group_id}) "
+          f"join_code={group.join_code} admin={admin.email}")
+    return TokenOut(access_token=create_token(admin, group),
+                     user=_user_out(admin, include_join_code=True))
+
+
+@app.post("/auth/student/signup", response_model=TokenOut)
+async def student_register(payload: StudentRegisterIn, db: AsyncSession = Depends(get_db)):
+    """Student self-signup with the group's join code shared by the Admin."""
+    group = (await db.execute(select(WhatsAppGroup).where(
+        WhatsAppGroup.join_code == payload.join_code.strip().upper()
+    ))).scalar_one_or_none()
+    if group is None or not group.is_active:
+        raise HTTPException(status_code=404, detail="Invalid or inactive join code")
+
+    dup = (await db.execute(select(User).where(User.email == payload.email))).scalar_one_or_none()
+    if dup:
+        raise HTTPException(status_code=409, detail="Email already registered — log in instead")
+
+    student = User(
+        group_id=group.id, role="STUDENT",
+        email=payload.email, password_hash=hash_password(payload.password),
+        full_name=payload.full_name,
+        roll_number=payload.roll_number, academic_year=payload.academic_year,
+        division=payload.division, phone=payload.phone,
+    )
+    db.add(student)
+    try:
+        await db.flush()
+    except IntegrityError as e:
+        await db.rollback()
+        if e.orig and e.orig.args and e.orig.args[0] == 1062:
+            raise HTTPException(status_code=409,
+                                detail="Roll number already registered in this group")
+        raise
+
+    await db.commit()
+    print(f"✅ STUDENT REGISTERED  {student.email} → group {group.group_name}")
+    return TokenOut(access_token=create_token(student, group),
+                     user=_user_out(student))
+
+
+@app.post("/auth/login", response_model=TokenOut)
+async def login(payload: LoginIn, db: AsyncSession = Depends(get_db)):
+    user = (await db.execute(select(User).where(
+        User.email == payload.email))).scalar_one_or_none()
+    if (user is None or not user.is_active
+            or not verify_password(payload.password, user.password_hash)):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    user.last_login_at = datetime.utcnow()
+    await db.commit()
+    return TokenOut(access_token=create_token(user, user.group),
+                    user=_user_out(user, include_join_code=(user.role == "ADMIN")))
+
+
+@app.get("/auth/me", response_model=UserOut)
+async def me(current_user: Optional[User] = Depends(optional_user)):
+    if current_user is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    return _user_out(current_user, include_join_code=(current_user.role == "ADMIN"))
 
 
 # ---------------------------------------------------------------------------
