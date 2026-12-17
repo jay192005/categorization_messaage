@@ -1,0 +1,1 @@
+layoutmv3/my-custom-layoutlmv3-optimized.pt filter=lfs diff=lfs merge=lfs -text

@@ -31,6 +31,7 @@ uploads/
 
 # ── ML model weights & caches (too large for git) ────────────────────────────
 *.pt
+!layoutmv3/my-custom-layoutlmv3-optimized.pt
 *.onnx
 *.bin
 model_cache/
