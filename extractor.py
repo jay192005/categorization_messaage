@@ -28,10 +28,18 @@ import tarfile
 import zipfile
 from typing import Dict, Optional
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 # ---------------------------------------------------------------------------
-# Lazy singletons
+# Shared RapidOCR singleton — initialised once at import time (or at FastAPI
+# startup via warm_ocr_engine()).
+#
+# rapidocr-onnxruntime 1.x accepts flat kwargs that override config.yaml:
+#   use_cls             – skip the 0°/180° orientation ONNX session (3 → 2 models)
+#   max_side_len        – cap longest side before det (2000 → 1024)
+#   Det.limit_type      – "max" caps the LONG side (was "min" = short side)
+#   Det.limit_side_len  – max long-side resolution sent to det model
+#   intra_op_num_threads / inter_op_num_threads – prevent core saturation
 # ---------------------------------------------------------------------------
 _ocr_engine = None
 
@@ -39,9 +47,46 @@ _ocr_engine = None
 def _get_ocr():
     global _ocr_engine
     if _ocr_engine is None:
-        from rapidocr_onnxruntime import RapidOCR
-        _ocr_engine = RapidOCR()
+        _ocr_engine = _build_ocr()
     return _ocr_engine
+
+
+def _build_ocr():
+    _threads = int(os.getenv("OCR_THREADS", "1"))  # 1 for 2-vCPU VPS; raise for bigger machines
+    from rapidocr_onnxruntime import RapidOCR
+    return RapidOCR(
+        use_cls=False,                   # skip orientation model → ~33% fewer ONNX ops
+        max_side_len=1024,               # was 2000; plenty for notice text
+        **{
+            "Det.limit_type":    "max",  # cap LONG side (better for tall posters)
+            "Det.limit_side_len": 800,   # max long-side px sent to det model
+        },
+        intra_op_num_threads=_threads,   # env-driven; default 1 for 2-vCPU VPS
+        inter_op_num_threads=1,          # sequential inter-op is sufficient
+    )
+
+
+def warm_ocr_engine():
+    """Call once at FastAPI startup so the first real request does not pay cold ONNX latency."""
+    global _ocr_engine
+    if _ocr_engine is None:
+        _ocr_engine = _build_ocr()
+        # Synthetic warm-up image — a white image with printed text at poster
+        # scale forces BOTH det and rec ONNX sessions to load their weights.
+        # Must be large enough that det actually finds a text region to pass to rec.
+        import numpy as np
+        from PIL import ImageDraw
+        warmup_img = Image.new("RGB", (640, 120), color=(255, 255, 255))
+        draw = ImageDraw.Draw(warmup_img)
+        draw.text((10, 10), "NOTICE: Exam scheduled Monday 9AM Hall B", fill=(0, 0, 0))
+        draw.text((10, 50), "All students must carry Hall Ticket and ID", fill=(0, 0, 0))
+        draw.text((10, 90), "Late entry strictly not allowed after 9:15", fill=(0, 0, 0))
+        try:
+            _ocr_engine(np.array(warmup_img))
+        except Exception:
+            pass   # warmup failure is non-fatal
+        _threads = int(os.getenv("OCR_THREADS", "1"))
+        print(f"✅ RapidOCR engine ready (use_cls=False, max_side=1024, threads={_threads}/1)")
 
 
 # ---------------------------------------------------------------------------
@@ -92,13 +137,45 @@ def _readable(text: str, threshold: int = 10) -> bool:
 # ---------------------------------------------------------------------------
 # Image  (RapidOCR, RGBA-safe)
 # ---------------------------------------------------------------------------
+
+# SHA-256 dedup cache: {hex_digest: extracted_text}
+# Forwarded posters sent to multiple groups only pay the OCR cost once.
+import hashlib
+from functools import lru_cache
+
+_ocr_cache: dict[str, str] = {}
+_OCR_CACHE_MAX = 512          # evict oldest when over this size
+
+# Hard file-size gate — images larger than this skip OCR entirely
+_OCR_MAX_BYTES = 5 * 1024 * 1024   # 5 MB
+
+
+def _resize_for_ocr(img: Image.Image, max_side: int = 800) -> Image.Image:
+    """
+    Downscale so the longest side ≤ max_side.
+    Poster headlines and dates stay readable; pixel work drops proportionally.
+    """
+    if max(img.size) > max_side:
+        img = img.copy()
+        img.thumbnail((max_side, max_side), Image.LANCZOS)
+    return img
+
+
 def _ocr_pil(img: Image.Image) -> str:
     """Run RapidOCR on a PIL Image. Returns joined text."""
+    # Correct EXIF orientation before any processing — sideways phone shots
+    # would otherwise produce garbled or empty OCR output.
+    img = ImageOps.exif_transpose(img)
+
     if img.mode not in ("RGB", "L"):
         bg = Image.new("RGB", img.size, (255, 255, 255))
         rgba = img.convert("RGBA")
         bg.paste(rgba, mask=rgba.split()[-1])
         img = bg
+
+    # Resize before inference
+    img = _resize_for_ocr(img, max_side=800)
+
     import numpy as np
     result, _ = _get_ocr()(np.array(img))
     if not result:
@@ -107,8 +184,42 @@ def _ocr_pil(img: Image.Image) -> str:
 
 
 def extract_image_text(path: str) -> str:
-    """RapidOCR on any image file (jpg/png/webp/etc.)."""
-    return deglue_ocr_text(_ocr_pil(Image.open(path)))
+    """
+    RapidOCR on any image file with:
+      1. Hard size gate  — files > 5 MB return empty (caption-only fallback)
+      2. SHA-256 cache   — forwarded posters run OCR only once
+      3. Resize to 800px — before inference
+    """
+    # 1. Hard size gate — uses os.path.getsize() (no I/O on file content).
+    #    Must come before open(path, "rb").read() to protect the 1536 MB container cap.
+    try:
+        if os.path.getsize(path) > _OCR_MAX_BYTES:
+            print(f"  [OCR] skipped — file too large ({os.path.getsize(path)//1024} KB > {_OCR_MAX_BYTES//1024} KB)")
+            return ""
+    except OSError:
+        return ""
+
+    # 2. SHA-256 dedup cache — bytes are read HERE, only after the size gate passes.
+    try:
+        raw = open(path, "rb").read()
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest in _ocr_cache:
+            print(f"  [OCR] cache hit — skipping inference")
+            return _ocr_cache[digest]
+    except OSError:
+        raw = None
+        digest = None
+
+    # 3. Run OCR (with resize inside _ocr_pil)
+    result = deglue_ocr_text(_ocr_pil(Image.open(path)))
+
+    # Store in cache (evict oldest entry when full)
+    if digest:
+        if len(_ocr_cache) >= _OCR_CACHE_MAX:
+            _ocr_cache.pop(next(iter(_ocr_cache)))
+        _ocr_cache[digest] = result
+
+    return result
 
 
 # ---------------------------------------------------------------------------

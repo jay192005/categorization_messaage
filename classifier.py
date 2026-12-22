@@ -123,9 +123,13 @@ class SemanticClassifier:
             self._classes = list(self._clf.classes_)
 
             os.makedirs(CACHE_DIR, exist_ok=True)
+            _local_only = os.environ.get("FASTEMBED_LOCAL_ONLY", "false").strip().lower() in ("1", "true", "yes")
             self._embedder = TextEmbedding(
                 model_name=self._meta["embed_model"],
                 cache_dir=CACHE_DIR,
+                threads=1,                        # 1 intra-op thread — prevents core saturation
+                enable_cpu_mem_arena=False,        # releases peak RAM after long OCR texts
+                local_files_only=_local_only,      # True in Docker once model volume is seeded
             )
             self._ready = True
             print(f"✅ Semantic classifier ready "
@@ -133,7 +137,18 @@ class SemanticClassifier:
                   f"holdout acc {self._meta.get('holdout_accuracy',0)*100:.1f}%)")
 
     # ── inference ────────────────────────────────────────────────────────
+    # Maximum characters fed to the embedder.
+    # College notice titles, dates, and action items appear in the first
+    # ~500 chars. 1,200 chars covers even verbose PDF extracts while keeping
+    # encoding time flat regardless of OCR output length.
+    _EMBED_MAX_CHARS = 1_200
+
     def _embed(self, text: str):
+        # Truncate before embedding so long OCR output stays fast.
+        # Slice at the last space inside the limit so a word isn't cut in half.
+        if len(text) > self._EMBED_MAX_CHARS:
+            cut = text[: self._EMBED_MAX_CHARS].rfind(" ")
+            text = text[: cut if cut > 0 else self._EMBED_MAX_CHARS]
         vecs = list(self._embedder.embed([_BGE_PREFIX + text]))
         return vecs[0]
 

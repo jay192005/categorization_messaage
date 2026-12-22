@@ -82,6 +82,14 @@ class Notice(Base):
     model_probabilities = Column(JSON,         nullable=True)  # NULL when BYPASSED
     routing_reason      = Column(VARCHAR(500), nullable=True)
 
+    # Urgency-aware SLA auto-publish lifecycle
+    is_urgent            = Column(Boolean,    nullable=False, default=False)
+    review_status        = Column(VARCHAR(20), nullable=False, default="PENDING")
+    pending_verification = Column(Boolean,    nullable=False, default=False)
+    verification_reason  = Column(VARCHAR(500), nullable=True)
+    queued_at            = Column(DateTime,   nullable=True)
+    auto_published_at    = Column(DateTime,   nullable=True)
+
     # Dashboard state
     status      = Column(MySQLEnum("PUBLISHED", "PENDING_REVIEW", "REJECTED", "ARCHIVED"),
                          nullable=False, default="PENDING_REVIEW")
@@ -106,6 +114,7 @@ class Notice(Base):
         Index("idx_whatsapp_timestamp", "whatsapp_timestamp"),
         Index("idx_message_type",       "message_type"),
         Index("idx_source_group",       "source_group_id"),
+        Index("idx_notices_sla",        "review_status", "queued_at"),
     )
 
     def __repr__(self):

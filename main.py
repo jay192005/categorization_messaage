@@ -49,7 +49,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute, compile_path
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import exists, func, or_, select, text
+from sqlalchemy import delete, exists, func, or_, select, text
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,15 +60,17 @@ from auth import (
 )
 from classifier import classifier, evaluate_routing
 from database import AsyncSessionLocal, Base, engine, get_db
-from extractor import clean_plain_text
+from extractor import clean_plain_text, warm_ocr_engine
 from models import (
     VALID_MESSAGE_TYPES, Category, Notice, NoticeCategory, UserNoticeState,
     User, WhatsAppGroup,
 )
 from router import route as router_route
+from sla_sweeper import start_scheduler, append_feedback_log
 from schemas import (
     AdminRegisterIn, CategorySummaryOut, CategoryTagOut, LoginIn,
-    MessagePayload, NoticeListResponse, NoticeResponse, ReviewRequest,
+    MessagePayload, NoticeListResponse, NoticeResponse, RecategorizeIn,
+    ReviewRequest,
     RotateCodeOut, StudentListResponse, StudentRegisterIn, StudentStatusPatch,
     TextPayload, TokenOut, UserOut,
 )
@@ -79,7 +81,7 @@ from schemas import (
 UPLOADS_DIR = r"C:\Projects\messge_categorization\uploads"
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 
-_extract_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="extract_worker")
+_extract_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="extract_worker")
 _VALID_MSG_SET    = set(VALID_MESSAGE_TYPES)
 
 # Optional admin key (X-Admin-Key header). Unset = open access.
@@ -111,7 +113,12 @@ os.makedirs(UPLOADS_DIR, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")
 
 
-_cat_id_cache: Dict[str, int] = {}
+def _utcnow_naive() -> datetime:
+    """Return current UTC as a naive datetime — matches MySQL DATETIME column."""
+    from datetime import timezone as _tz
+    return datetime.now(_tz.utc).replace(tzinfo=None)
+
+
 
 
 @app.on_event("startup")
@@ -130,6 +137,8 @@ async def startup_event():
     print(f"✅ Category cache: {_cat_id_cache}")
 
     classifier.load()   # FastEmbed ONNX + LogisticRegression — CPU singleton
+    warm_ocr_engine()   # RapidOCR — pre-load ONNX sessions at startup
+    start_scheduler()   # SLA auto-publish sweeper (AsyncIOScheduler, once)
 
 
 # ===========================================================================
@@ -188,7 +197,13 @@ async def _persist_notice(payload_fields: dict, route_result: dict,
         model_probabilities = None if is_bypass else route_result["probs"],
         routing_reason      = routing["reason"],
         status              = routing["status"],
-    )
+        # Urgency-aware SLA lifecycle (all naive UTC)
+        is_urgent            = bool(routing.get("is_urgent", False)),
+        review_status        = "PENDING"    if routing["status"] == "PENDING_REVIEW" else "PUBLISHED",
+        pending_verification = False,
+        verification_reason  = None,
+        queued_at            = _utcnow_naive() if routing["status"] == "PENDING_REVIEW" else None,
+        auto_published_at    = None,    )
     db.add(notice)
 
     try:
@@ -436,7 +451,7 @@ async def categories_summary(
         SELECT c.id, c.name, c.description,
                COUNT(n.id) AS total_published,
                COALESCE(SUM(CASE
-                   WHEN NOT EXISTS (
+                   WHEN n.id IS NOT NULL AND NOT EXISTS (
                        SELECT 1 FROM user_notice_states s
                        WHERE s.user_id = :uid AND s.notice_id = n.id AND s.is_read = 1
                    ) THEN 1 ELSE 0 END), 0) AS unseen_count
@@ -914,8 +929,12 @@ async def admin_queue(
 ):
     # Group scoping: a JWT admin only sees their own group's pending notices
     sgid = admin.group.source_group_id if admin is not None else None
-    stmt  = select(Notice).where(Notice.status == "PENDING_REVIEW").order_by(
-        Notice.received_at.desc())
+    # Queue = classic PENDING_REVIEW rows PLUS overdue SLA auto-published rows
+    # still awaiting admin verification (pending_verification = TRUE).
+    stmt = select(Notice).where(or_(
+        Notice.status == "PENDING_REVIEW",
+        Notice.pending_verification.is_(True),
+    )).order_by(Notice.is_urgent.desc(), Notice.received_at.asc())
     if sgid:
         stmt = stmt.where(Notice.source_group_id == sgid)
     total = (await db.execute(
@@ -928,6 +947,19 @@ async def admin_queue(
 # ===========================================================================
 # PATCH /admin/notices/{id}/review
 # ===========================================================================
+def _assert_notice_ownership(n: Notice, admin: Optional[User]):
+    """Group scoping shared by review + delete endpoints.
+    Normalised JID compare; a NULL/blank notice group id counts as a legacy
+    row that any admin of this deployment may manage (never blocked)."""
+    if admin is None:
+        return
+    notice_gid = (n.source_group_id or "").strip().lower()
+    admin_gid  = (admin.group.source_group_id or "").strip().lower()
+    if notice_gid and notice_gid != admin_gid:
+        raise HTTPException(status_code=403,
+                            detail="This notice belongs to a different group")
+
+
 @app.patch("/admin/notices/{notice_id}/review")
 async def admin_review(
     notice_id: int, body: ReviewRequest, db: AsyncSession = Depends(get_db),
@@ -937,9 +969,7 @@ async def admin_review(
     if not n:
         raise HTTPException(404, "Notice not found")
 
-    # Group ownership: a JWT admin may only review their own group's notices
-    if admin is not None and n.source_group_id != admin.group.source_group_id:
-        raise HTTPException(403, "This notice belongs to a different group")
+    _assert_notice_ownership(n, admin)
 
     n.reviewed_by = (admin.full_name if admin is not None else None) or body.reviewed_by
     n.reviewed_at = datetime.utcnow()
@@ -960,6 +990,130 @@ async def admin_review(
     await db.commit()
     return {"status": body.action, "notice_id": notice_id,
             "reviewed_by": body.reviewed_by, "categories": body.categories}
+
+
+@app.delete("/admin/notices/{notice_id}")
+async def admin_delete_notice(
+    notice_id: int,
+    db: AsyncSession = Depends(get_db),
+    admin: Optional[User] = Depends(require_admin),
+):
+    notice = (await db.execute(
+        select(Notice).where(Notice.id == notice_id)
+    )).scalar_one_or_none()
+    if notice is None:
+        raise HTTPException(404, "Notice not found")
+    _assert_notice_ownership(notice, admin)
+
+    media_path = notice.media_path
+    await db.execute(delete(UserNoticeState).where(UserNoticeState.notice_id == notice_id))
+    await db.delete(notice)
+    await db.commit()
+
+    media_deleted = True
+    if media_path:
+        upload_root = os.path.realpath(UPLOADS_DIR)
+        resolved_media = os.path.realpath(media_path)
+        try:
+            is_upload = os.path.commonpath((upload_root, resolved_media)) == upload_root
+        except ValueError:
+            is_upload = False
+
+        if is_upload:
+            try:
+                os.remove(resolved_media)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                media_deleted = False
+                print(f"⚠️  Deleted notice {notice_id}, but could not remove media: {e}")
+        else:
+            media_deleted = False
+            print(f"⚠️  Deleted notice {notice_id}, but media path is outside uploads: {media_path}")
+
+    return {"status": "deleted", "notice_id": notice_id, "media_deleted": media_deleted}
+
+
+# ===========================================================================
+# PATCH /admin/notices/{id}/verify — one-click Confirm for SLA auto-published
+# ===========================================================================
+@app.patch("/admin/notices/{notice_id}/verify")
+async def admin_verify_notice(
+    notice_id: int,
+    db: AsyncSession = Depends(get_db),
+    admin: Optional[User] = Depends(require_admin),
+):
+    if admin is None:
+        raise HTTPException(status_code=403, detail="Admin JWT required")
+    n = (await db.execute(select(Notice).where(Notice.id == notice_id))).scalar_one_or_none()
+    if not n:
+        raise HTTPException(404, "Notice not found")
+    _assert_notice_ownership(n, admin)
+
+    if not n.pending_verification:
+        raise HTTPException(status_code=409,
+                            detail="Notice is not awaiting verification")
+
+    n.review_status        = "VERIFIED"
+    n.pending_verification = False
+    n.verification_reason  = (
+        f"Verified by {admin.full_name}"
+        f"{' — ' + n.verification_reason.split(' — ')[0] if n.verification_reason else ''}"
+    )
+    n.reviewed_by = admin.full_name
+    n.reviewed_at = datetime.utcnow()
+    await db.commit()
+    print(f"✅ SLA notice id={notice_id} verified by {admin.email}")
+    return {"status": "verified", "notice_id": notice_id,
+            "pending_verification": False}
+
+
+# ===========================================================================
+# PATCH /admin/notices/{id}/recategorize — re-route an auto-published notice
+# ===========================================================================
+@app.patch("/admin/notices/{notice_id}/recategorize")
+async def admin_recategorize_notice(
+    notice_id: int,
+    body: RecategorizeIn,
+    db: AsyncSession = Depends(get_db),
+    admin: Optional[User] = Depends(require_admin),
+):
+    if admin is None:
+        raise HTTPException(status_code=403, detail="Admin JWT required")
+    n = (await db.execute(select(Notice).where(Notice.id == notice_id))).scalar_one_or_none()
+    if not n:
+        raise HTTPException(404, "Notice not found")
+    _assert_notice_ownership(n, admin)
+
+    await db.execute(
+        NoticeCategory.__table__.delete().where(NoticeCategory.notice_id == notice_id))
+    for i, name in enumerate(body.categories):
+        cat_id = await _get_cat_id(name.upper(), db)
+        db.add(NoticeCategory(
+            notice_id=notice_id, category_id=cat_id,
+            confidence_score=100.0, is_primary=(i == 0), assigned_by="ADMIN",
+        ))
+
+    # Recategorizing also clears the verification flag — the admin has acted.
+    n.review_status        = "VERIFIED"
+    n.pending_verification = False
+    n.verification_reason  = f"Recategorized to {', '.join(body.categories)} by {admin.full_name}"
+    n.reviewed_by = admin.full_name
+    n.reviewed_at = datetime.utcnow()
+    await db.commit()
+
+    # Log recategorisation for future retraining
+    old_cats = [lnk.category.name for lnk in (n.category_links or []) if lnk.category]
+    old_cat  = old_cats[0] if old_cats else "NONE"
+    append_feedback_log(
+        notice_id=notice_id, raw_text=n.raw_text,
+        old_cat=old_cat, new_cat=body.categories[0],
+        action="ADMIN_RECATEGORIZE", admin_email=admin.email,
+    )
+
+    print(f"✅ SLA notice id={notice_id} recategorized to {body.categories} by {admin.email}")
+    return {"status": "recategorized", "notice_id": notice_id,
+            "categories": body.categories, "pending_verification": False}
 
 
 # ===========================================================================
@@ -1274,8 +1428,12 @@ def _to_response(n: Notice, user_state: Optional[dict] = None) -> NoticeResponse
         top_confidence=float(n.top_confidence or 0.0),
         routing_action=n.routing_action, model_probabilities=n.model_probabilities,
         routing_reason=n.routing_reason, status=n.status,
+        is_urgent=bool(n.is_urgent) if n.is_urgent is not None else False,
+        review_status=n.review_status or "PUBLISHED",
         is_edited=bool(n.is_edited), edited_at=n.edited_at,
         reviewed_by=n.reviewed_by, reviewed_at=n.reviewed_at, created_at=n.created_at,
+        pending_verification=bool(n.pending_verification) if n.pending_verification is not None else False,
+        verification_reason=n.verification_reason,
         categories=cats,
         **({"is_read": user_state["is_read"],
             "is_bookmarked": user_state["is_bookmarked"]} if user_state else {}),
@@ -1284,4 +1442,4 @@ def _to_response(n: Notice, user_state: Optional[dict] = None) -> NoticeResponse
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False, workers=1)

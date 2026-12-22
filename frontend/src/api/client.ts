@@ -76,6 +76,10 @@ export interface Notice {
   model_probabilities:  Record<string, number> | null;
   routing_reason:       string | null;
   status:               NoticeStatus;
+  is_urgent:            boolean;
+  review_status:        string;
+  pending_verification: boolean | null;
+  verification_reason:  string | null;
   is_edited:            boolean;
   edited_at:            string | null;
   reviewed_by:          string | null;
@@ -204,6 +208,15 @@ export const reviewNotice = (
     ...(categories ? { categories } : {}),
   }, token ? { Authorization: `Bearer ${token}` } : undefined);
 
+/** DELETE /api/admin/notices/{id} — permanently removes a notice. */
+export const deleteNotice = (noticeId: number, token?: string) =>
+  req<{ status: string; notice_id: number; media_deleted: boolean }>(
+    'DELETE',
+    `/api/admin/notices/${noticeId}`,
+    undefined,
+    token ? { Authorization: `Bearer ${token}` } : undefined,
+  );
+
 /** GET /api/admin/notices */
 export const fetchAdminNotices = (status = 'REJECTED,ARCHIVED', limit = 50, offset = 0, token?: string) =>
   get<NoticeListResponse>(`/api/admin/notices?status=${status}&limit=${limit}&offset=${offset}`,
@@ -316,4 +329,20 @@ export const setStudentStatus = (token: string, studentId: number, is_active: bo
 /** POST /api/admin/group/rotate-code */
 export const rotateJoinCode = (token: string) =>
   req<RotateCodeResp>('POST', '/api/admin/group/rotate-code', {},
+    { Authorization: `Bearer ${token}` })
+
+// ---------------------------------------------------------------------------
+// SLA auto-publish verification actions (admin)
+// ---------------------------------------------------------------------------
+
+/** PATCH /api/admin/notices/{id}/verify — Confirm an SLA auto-published notice */
+export const verifyNotice = (token: string, noticeId: number) =>
+  patch<{ status: string; notice_id: number; pending_verification: boolean }>(
+    `/api/admin/notices/${noticeId}/verify`, {},
+    { Authorization: `Bearer ${token}` })
+
+/** PATCH /api/admin/notices/{id}/recategorize — re-route + confirm in one call */
+export const recategorizeNotice = (token: string, noticeId: number, categories: string[]) =>
+  patch<{ status: string; notice_id: number; categories: string[] }>(
+    `/api/admin/notices/${noticeId}/recategorize`, { categories },
     { Authorization: `Bearer ${token}` })

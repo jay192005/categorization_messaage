@@ -31,12 +31,15 @@ import {
 } from './hooks/useApi'
 import {
   fetchStudents,
+  deleteNotice as deleteNoticeApi,
   login as apiLogin,
   markAllRead,
+  recategorizeNotice,
   reviewNotice,
   rotateJoinCode,
   setStudentStatus,
   studentSignup,
+  verifyNotice,
 } from './api/client'
 import type {
   AdminAnalytics,
@@ -162,8 +165,18 @@ const btn  = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg 
 const mono = 'font-mono text-xs'
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
+// Backend stores naive-UTC timestamps ("2026-12-17T13:29:10", no zone suffix).
+// JS would parse those as LOCAL time, showing every notice 5h30m off for IST.
+// Append 'Z' so they parse as UTC; toLocaleString/ago then render true IST.
+function parseUTC(ts: string | number): number {
+  if (typeof ts === 'number') return ts
+  return /[zZ]$|[+-]\d{2}:?\d{2}$/.test(ts)
+    ? new Date(ts).getTime()
+    : new Date(`${ts}Z`).getTime()
+}
+
 function ago(ts: string | number): string {
-  const ms = typeof ts === 'number' ? ts : new Date(ts).getTime()
+  const ms = parseUTC(ts)
   const m  = Math.max(0, Math.floor((Date.now() - ms) / 60_000))
   if (m < 1)    return 'Just now'
   if (m < 60)   return `${m}m ago`
@@ -697,7 +710,7 @@ function StudentsPanel({ token, user, onTell }: {
                   <td className="px-4 py-3 text-slate-500">{s.email}</td>
                   <td className="px-4 py-3 text-slate-500">{s.phone ?? '—'}</td>
                   <td className="px-4 py-3 font-mono text-xs text-slate-400">
-                    {s.created_at ? new Date(s.created_at).toLocaleDateString() : '—'}
+                    {s.created_at ? new Date(parseUTC(s.created_at)).toLocaleDateString() : '—'}
                   </td>
                   <td className="px-4 py-3">
                     <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-bold ${s.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>
@@ -746,7 +759,11 @@ function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
 }
 
 // ─── archive panel ────────────────────────────────────────────────────────────
-function ArchivePanel({ notices, onRestore }: { notices: UINotice[]; onRestore: (n: UINotice) => void }) {
+function ArchivePanel({ notices, onRestore, onDelete }: {
+  notices: UINotice[]
+  onRestore: (n: UINotice) => void
+  onDelete: (n: UINotice) => void
+}) {
   const [q, setQ] = useState('')
   const [status, setStatus] = useState('all')
   const rows = notices.filter(n =>
@@ -780,10 +797,16 @@ function ArchivePanel({ notices, onRestore }: { notices: UINotice[]; onRestore: 
                 <td className="px-4 py-3"><Badge ci={n.status === 'REJECTED' ? 4 : 5}>{n.status}</Badge></td>
                 <td className="px-4 py-3 text-xs text-slate-400">{n.reviewed_by ?? '—'}</td>
                 <td className="px-4 py-3">
-                  <button onClick={() => onRestore(n)}
-                    className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-semibold text-teal-700 hover:bg-teal-100">
-                    Restore
-                  </button>
+                  <div className="flex gap-2">
+                    <button onClick={() => onRestore(n)}
+                      className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-semibold text-teal-700 hover:bg-teal-100">
+                      Restore
+                    </button>
+                    <button onClick={() => onDelete(n)}
+                      className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100">
+                      Delete
+                    </button>
+                  </div>
                 </td>
               </tr>
             ))}
@@ -808,7 +831,6 @@ export default function App() {
 
   // ── navigation & UI state ─────────────────────────────────────────────────
   const [page,       setPage]       = useState('Dashboard')
-  const [admin,      setAdmin]      = useState(false)
   const [sideOpen,   setSideOpen]   = useState(false)
   const [searchRaw,  setSearchRaw]  = useState('')
   const [searchQ,    setSearchQ]    = useState('')
@@ -834,10 +856,9 @@ export default function App() {
   function handleAuth(t: string, u: AuthUser) {
     setToken(t); setAuthUser(u)
     setPage('Dashboard')
-    setAdmin(u.role === 'ADMIN')
   }
   function handleLogout() {
-    clearAuth(); setToken(null); setAuthUser(null); setAdmin(false); setPage('Dashboard')
+    clearAuth(); setToken(null); setAuthUser(null); setPage('Dashboard')
   }
 
   // ── show login/signup before any data hooks fire ───────────────────────────
@@ -904,7 +925,7 @@ export default function App() {
   // ── computed stats ────────────────────────────────────────────────────────
   const reviewItem  = queueSel !== undefined ? pending.find(n => n.id === queueSel) : pending[0]
   const detailItem  = detailId !== undefined ? liveList.find(n => n.id === detailId) ?? pending.find(n => n.id === detailId) : undefined
-  const today       = published.filter(n => new Date(n.received_at).toDateString() === new Date().toDateString()).length
+  const today       = published.filter(n => new Date(parseUTC(n.received_at)).toDateString() === new Date().toDateString()).length
   const autoP       = published.filter(n => !n.reviewed_by).length
   const autoRatio   = published.length ? Math.round((autoP / published.length) * 100) : 0
   const urgent      = unread.find(n => n.ci === 4) ?? unread.find(n => n.ci2 === 4)
@@ -986,6 +1007,50 @@ export default function App() {
       tell(action === 'approve' ? `Published to ${CATS[assign.p].name}` : action === 'reject' ? 'Rejected' : 'Archived')
       refreshQueue(); refreshNotices(); refreshSummary()
       if (detailId === n.id) setDetailId(undefined)
+      setQueueSel(undefined)
+    } catch (e) { tell(e instanceof Error ? e.message : 'Error', true) }
+  }
+
+  async function permanentlyDelete(n: UINotice) {
+    const preview = (n.raw_text ?? n.extracted_text ?? '(media notice)').slice(0, 100)
+    if (!window.confirm(`Permanently delete this notice?\n\n"${preview}"\n\nThis cannot be undone.`)) return
+
+    try {
+      const result = await deleteNoticeApi(n.id, tok ?? undefined)
+      tell(
+        result.media_deleted
+          ? 'Notice permanently deleted'
+          : 'Notice deleted, but its uploaded media could not be removed',
+        !result.media_deleted,
+      )
+      setDetailId(undefined)
+      setQueueSel(undefined)
+      refreshQueue()
+      refreshArchive()
+      refreshNotices()
+      refreshSummary()
+      refreshAnalytics()
+    } catch (e) {
+      tell(e instanceof Error ? e.message : 'Delete failed', true)
+    }
+  }
+
+  async function confirmSlaNotice(n: UINotice) {
+    try {
+      await verifyNotice(tok, n.id)
+      tell('SLA notice confirmed')
+      refreshQueue(); refreshNotices(); refreshSummary()
+      setQueueSel(undefined)
+    } catch (e) { tell(e instanceof Error ? e.message : 'Error', true) }
+  }
+
+  async function recategorizeSlaNotice(n: UINotice) {
+    const catNames = [CATS[assign.p].key,
+                      ...(assign.s !== undefined ? [CATS[assign.s].key] : [])]
+    try {
+      await recategorizeNotice(tok, n.id, catNames)
+      tell(`Recategorized to ${CATS[assign.p].name}`)
+      refreshQueue(); refreshNotices(); refreshSummary()
       setQueueSel(undefined)
     } catch (e) { tell(e instanceof Error ? e.message : 'Error', true) }
   }
@@ -1314,9 +1379,15 @@ export default function App() {
                         <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
                           <Badge ci={1}>{groupName(n)}</Badge>
                           <span>{n.sender_name}</span>
-                          <time dateTime={n.received_at} className={mono}>{new Date(n.received_at).toLocaleString()}</time>
+                          <time dateTime={n.received_at} className={mono}>{new Date(parseUTC(n.received_at)).toLocaleString()}</time>
                           {!n.read && <span className="rounded-full bg-teal-100 px-2 py-0.5 text-xs font-bold text-teal-800">NEW</span>}
-                          {n.is_edited && <span title={n.edited_at ? `Edited ${new Date(n.edited_at).toLocaleString()}` : undefined} className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-500">Edited</span>}
+                          {n.is_edited && <span title={n.edited_at ? `Edited ${new Date(parseUTC(n.edited_at)).toLocaleString()}` : undefined} className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-500">Edited</span>}
+                          {n.pending_verification && (
+                            <span title={n.verification_reason ?? undefined}
+                              className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-bold text-amber-700">
+                              Auto-posted • Awaiting Admin Verification
+                            </span>
+                          )}
                         </div>
                         <p className="line-clamp-2 text-sm font-medium">{(n.raw_text ?? n.extracted_text ?? '').slice(0, 150) || '(media notice)'}</p>
                         <div className="mt-1.5 flex flex-wrap gap-1.5 empty:hidden"><MediaChip n={n} /></div>
@@ -1432,6 +1503,23 @@ export default function App() {
                         </p>
                         <CategoryPicker value={assign} onChange={setAssign} />
                       </div>
+                      {reviewItem.pending_verification && (
+                        <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm">
+                          <p className="font-bold text-amber-800">Auto-posted • Awaiting Admin Verification</p>
+                          <p className="mt-0.5 text-amber-700">{reviewItem.verification_reason}</p>
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            <button className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                              onClick={() => confirmSlaNotice(reviewItem)}>Confirm</button>
+                            <button className={`${btn} border border-slate-200 text-xs`}
+                              onClick={() => recategorizeSlaNotice(reviewItem)}>
+                              Recategorize → {CATS[assign.p].name}{assign.s !== undefined ? ` + ${CATS[assign.s].name}` : ''}
+                            </button>
+                            <button className={`${btn} border border-rose-200 text-xs text-rose-700 hover:bg-rose-50`}
+                              onClick={() => permanentlyDelete(reviewItem)}>Remove</button>
+                          </div>
+                          <p className="mt-2 text-xs text-amber-600">Use the Assign Categories picker above, then Recategorize.</p>
+                        </div>
+                      )}
                       <div className="flex flex-wrap gap-2">
                         <button className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700"
                           onClick={() => decide(reviewItem, 'approve')}>
@@ -1439,6 +1527,8 @@ export default function App() {
                         </button>
                         <button className={`${btn} border border-rose-200 text-rose-700 hover:bg-rose-50`} onClick={() => decide(reviewItem, 'reject')}>Reject</button>
                         <button className={`${btn} border border-slate-200`} onClick={() => decide(reviewItem, 'archive')}>Archive</button>
+                        <button className={`${btn} border border-rose-200 text-rose-700 hover:bg-rose-50`}
+                          onClick={() => permanentlyDelete(reviewItem)}>Delete permanently</button>
                       </div>
                     </section>
                   ) : (
@@ -1455,7 +1545,7 @@ export default function App() {
 
             {/* ══ REJECTED & ARCHIVED ════════════════════════════════════════════ */}
             {!isListing && isAdmin && page === 'Rejected & Archived' && (
-              <ArchivePanel notices={archived} onRestore={async n => {
+              <ArchivePanel notices={archived} onDelete={permanentlyDelete} onRestore={async n => {
                 try {
                   await reviewNotice(n.id, 'approve', user.full_name, [CATS[n.ci].key], tok)
                   tell('Restored & published')
@@ -1532,7 +1622,7 @@ export default function App() {
                 <Badge ci={1}>{groupName(detailItem)}</Badge>
                 <span className="text-sm text-slate-500">{detailItem.sender_name}</span>
                 {detailItem.is_edited && (
-                  <span title={detailItem.edited_at ? `Edited ${new Date(detailItem.edited_at).toLocaleString()}` : undefined}
+                  <span title={detailItem.edited_at ? `Edited ${new Date(parseUTC(detailItem.edited_at)).toLocaleString()}` : undefined}
                     className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-500">Edited</span>
                 )}
               </div>
@@ -1540,7 +1630,7 @@ export default function App() {
                 {(detailItem.raw_text ?? detailItem.extracted_text ?? '').slice(0, 140) || '(media notice)'}
               </h2>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <time className={`${mono} text-slate-400`} dateTime={detailItem.received_at}>{new Date(detailItem.received_at).toLocaleString()}</time>
+                <time className={`${mono} text-slate-400`} dateTime={detailItem.received_at}>{new Date(parseUTC(detailItem.received_at)).toLocaleString()}</time>
                 <button className={`${btn} border border-slate-200 text-xs`} onClick={() => setRead(detailItem.id, !detailItem.read)}>
                   {detailItem.read ? 'Mark Unread' : 'Mark Read'}
                 </button>
@@ -1580,8 +1670,12 @@ export default function App() {
                 <button className={`${btn} border border-slate-200 text-xs`} aria-pressed={detailItem.saved} onClick={() => toggleBm(detailItem.id, detailItem.saved)}>
                   <Icon name="save" size={13} />{detailItem.saved ? 'Bookmarked' : 'Bookmark'}
                 </button>
-                {admin && (
-                  <button className={`${btn} border border-rose-200 text-xs text-rose-700 hover:bg-rose-50`} onClick={() => decide(detailItem, 'archive')}>Archive</button>
+                {isAdmin && (
+                  <>
+                    <button className={`${btn} border border-slate-200 text-xs`} onClick={() => decide(detailItem, 'archive')}>Archive</button>
+                    <button className={`${btn} border border-rose-200 text-xs text-rose-700 hover:bg-rose-50`}
+                      onClick={() => permanentlyDelete(detailItem)}>Delete permanently</button>
+                  </>
                 )}
               </div>
               {toast && <div role="status" className={`rounded-xl px-4 py-3 text-sm font-medium text-white ${toast.err ? 'bg-rose-600' : 'bg-slate-800'}`}>{toast.text}</div>}

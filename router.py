@@ -45,6 +45,61 @@ _VALID_MSG_TYPES = {
 }
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif"}
 
+# ---------------------------------------------------------------------------
+# Devanagari detection — fired before the English classifier.
+# When a message is predominantly Devanagari script it goes straight to the
+# Admin Queue with routing_reason="non_english_script" so the classifier
+# (trained on English) never sees it and doesn't hallucinate a category.
+# ---------------------------------------------------------------------------
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+
+
+def is_devanagari(text: str, min_chars: int = 6, min_ratio: float = 0.20) -> bool:
+    """True when ≥ min_chars Devanagari codepoints AND ≥ min_ratio of all chars."""
+    if not text:
+        return False
+    deva_chars = [c for c in text if _DEVANAGARI_RE.match(c)]
+    return len(deva_chars) >= min_chars and len(deva_chars) / max(len(text), 1) >= min_ratio
+
+# ---------------------------------------------------------------------------
+# Urgency detection — module-level compiled once.
+# English cues use \b word boundaries; Devanagari deliberately does NOT
+# (\b is ASCII-centric and misbehaves around Devanagari codepoints).
+# ---------------------------------------------------------------------------
+_URGENT_RE = re.compile(
+    r"\b(urgent(ly)?|asap|immediately|final call|last (date|chance|reminder)|"
+    r"deadline (is )?today|today (before|by)|before \d{1,2}\s?(am|pm|o'?clock)|"
+    r"strict(ly)? (action|before)|without delay|do it today|mandatory today)\b"
+    r"|आजच|तात्काळ|तात्कालीन|अत्यंत कठीण|घाई|अंतिम तारीख|अंतिम संधी|कालपेक्षा|"
+    r"लगेच|जास्त वेळ नाही|कडून तातडीचा|तातडीशी",
+    re.IGNORECASE,
+)
+
+# Probability cue: URGENT_ACTION share at/above this also flags urgency.
+_URGENT_PROB_THRESHOLD = 25.0
+
+
+def detect_urgency(combined_text: str, probs: Optional[Dict[str, Any]]) -> bool:
+    """True when either the wording or the classifier mass signals urgency."""
+    if combined_text and _URGENT_RE.search(combined_text):
+        return True
+    if probs:
+        try:
+            return float(probs.get("URGENT_ACTION", 0.0)) >= _URGENT_PROB_THRESHOLD
+        except (TypeError, ValueError):
+            return False
+    return False
+
+# Caption-first shortcut constants (module-level so regex is compiled once)
+_CAPTION_SKIP_LEN  = 60    # chars — "PFA" / "check this" won't trigger
+_CAPTION_SKIP_CONF = 70.0  # % confidence threshold
+_CAPTION_SKIP_GAP  = 15.0  # min gap between top-1 and top-2 probability
+_BOILERPLATE       = re.compile(
+    r"\b(attached|attachment|find\s+the|see\s+below|pfa|refer\s+to|"
+    r"check\s+this|please\s+find|as\s+attached|refer\s+attached)\b",
+    re.IGNORECASE,
+)
+
 
 # ---------------------------------------------------------------------------
 # Helper: BYPASSED result
@@ -61,6 +116,7 @@ def _bypass(msg_type: str, reason: str) -> RouterResult:
             "top_confidence": 0.0,
             "categories":     [],
             "reason":         reason,
+            "is_urgent":      False,
         },
     }
 
@@ -77,6 +133,7 @@ def _classify(
     res     = classifier.classify(text)
     routing = evaluate_routing(res["probabilities"])
     used    = model_used or ("HYBRID" if res["boost_applied"] else "SEMANTIC_TEXT")
+    routing["is_urgent"] = detect_urgency(text, res["probabilities"])
     return {
         "message_type":   msg_type,
         "model_used":     used,
@@ -250,6 +307,16 @@ async def route(
     if not has_text and not has_media:
         return _bypass("TEXT", "Empty message — no text or media")
 
+    # ── Devanagari / non-English script guard ─────────────────────────────
+    # Bypass the English classifier when the caption is predominantly Devanagari
+    # (Marathi, Hindi). The classifier was trained on English and would assign a
+    # random English category. The Admin Queue admin then reviews these manually.
+    # is_urgent is still detected via _URGENT_RE (Devanagari patterns included).
+    if has_text and is_devanagari(context):
+        r = _bypass(msg_type, "non_english_script")
+        r["routing"]["is_urgent"] = detect_urgency(context, None)
+        return r
+
     # ── POLL / Scheduled Event ────────────────────────────────────────────
     if msg_type == "POLL" or wa_lower in ("poll_creation", "poll", "scheduled_event_creation"):
         combined = _fuse(context, fname)
@@ -297,6 +364,31 @@ async def route(
         return _classify(combined, final_type, model_used="SEMANTIC_TEXT")
 
     # All other media: full extraction
+    # ── Caption-first shortcut for images ────────────────────────────────
+    # If the image has a substantial caption (≥ 60 chars), is not a vague
+    # redirect phrase, and the classifier is already confident (≥ 70%),
+    # skip OCR entirely — saves ~4-15 seconds per image.
+    if has_text and has_media and mime.startswith("image/"):
+        cap_clean = context.strip()
+        is_boilerplate = bool(_BOILERPLATE.search(cap_clean))
+        if len(cap_clean) >= _CAPTION_SKIP_LEN and not is_boilerplate:
+            quick     = _classify(_fuse(cap_clean, fname), msg_type)
+            top_conf  = quick["routing"]["top_confidence"]
+            # Also check the probability gap — a narrow margin means the image
+            # may resolve the ambiguity, so don't skip OCR in that case.
+            probs_sorted = sorted(quick["probs"].values(), reverse=True)
+            gap = probs_sorted[0] - probs_sorted[1] if len(probs_sorted) > 1 else top_conf
+            if top_conf >= _CAPTION_SKIP_CONF and gap >= _CAPTION_SKIP_GAP:
+                quick["routing"]["reason"] = (
+                    f"Caption-first shortcut — OCR skipped "
+                    f"(conf={top_conf}% ≥ {_CAPTION_SKIP_CONF}%, gap={gap:.1f}% ≥ {_CAPTION_SKIP_GAP}%) | "
+                    + quick["routing"]["reason"]
+                )
+                quick["ocr_ran"] = False
+                print(f"  [Router] caption shortcut — skipped OCR "
+                      f"(conf={top_conf}%, gap={gap:.1f}%)")
+                return quick
+
     try:
         ext_result = await asyncio.get_event_loop().run_in_executor(
             loop_executor, extract_media_text, media_path, mime)

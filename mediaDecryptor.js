@@ -132,10 +132,19 @@ async function decryptWhatsAppMedia(info) {
     // 1. Derive decryption keys
     const { iv, cipherKey } = deriveKeys(mediaKey, mediaType || 'image');
 
-    // 2. Fetch encrypted blob from CDN
+    // 2. Fetch encrypted blob from CDN — retry once on transient DNS/network
+    //    errors (ENOTFOUND / EAI_AGAIN) before giving up.
     const url = WA_CDN_BASE + directPath;
     console.log(`  [Decrypt] Fetching CDN: ${url.substring(0, 70)}...`);
-    const encBuf = await fetchBuffer(url);
+    let encBuf;
+    try {
+        encBuf = await fetchBuffer(url);
+    } catch (netErr) {
+        if (!['ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT'].includes(netErr.code)) throw netErr;
+        console.log(`  [Decrypt] transient network error (${netErr.code}) — retrying in 2 s…`);
+        await new Promise(r => setTimeout(r, 2000));
+        encBuf = await fetchBuffer(url);
+    }
     console.log(`  [Decrypt] Received ${encBuf.length} encrypted bytes`);
 
     if (encBuf.length < 20) throw new Error('CDN response too small — invalid media');

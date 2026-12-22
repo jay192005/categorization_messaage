@@ -555,6 +555,29 @@ def revoke_notice(conn: pymysql.Connection, wa_id: str) -> Optional[dict]:
     return {"notice_id": row["id"], "whatsapp_message_id": wa_id}
 
 
+def delete_notice(conn: pymysql.Connection, notice_id: int) -> Optional[dict]:
+    """Permanently remove a notice and its dependent rows."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, whatsapp_message_id, media_path FROM notices WHERE id = %s",
+            (notice_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+
+        cur.execute("DELETE FROM user_notice_states WHERE notice_id = %s", (notice_id,))
+        cur.execute("DELETE FROM notice_categories WHERE notice_id = %s", (notice_id,))
+        cur.execute("DELETE FROM notices WHERE id = %s", (notice_id,))
+
+    conn.commit()
+    return {
+        "notice_id": row["id"],
+        "whatsapp_message_id": row["whatsapp_message_id"],
+        "media_path": row["media_path"],
+    }
+
+
 # ---------------------------------------------------------------------------
 # PATCH /api/notices/edit
 # ---------------------------------------------------------------------------

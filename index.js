@@ -28,6 +28,21 @@ const LOG_GROUP_IDS = (process.env.LOG_GROUP_IDS || 'false').toLowerCase() === '
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 // ---------------------------------------------------------------------------
+// Survival guards — whatsapp-web.js occasionally leaves unhandled promise
+// rejections ("auth timeout", protocol races). Log and keep running instead
+// of crashing the whole bot (which also stops heartbeats/classification).
+// ---------------------------------------------------------------------------
+process.on('unhandledRejection', r =>
+    console.error('⚠️  Unhandled rejection (ignored):', (r && r.message) || r));
+process.on('uncaughtException', e =>
+    console.error('⚠️  Uncaught exception (ignored):', (e && e.message) || e));
+
+// Per-message dedup: 'message' and 'message_create' both fire for incoming
+// messages in wwebjs 1.34.x, so every image was processed twice.
+const _processed = new Set();
+const _PROCESSED_CAP = 5000;
+
+// ---------------------------------------------------------------------------
 // WhatsApp type → DB message_type ENUM
 // ---------------------------------------------------------------------------
 function waTypeToEnum(waType) {
@@ -257,6 +272,14 @@ const _handleMessage = async msg => {
         return; // wrong group — silently ignore
     }
 
+    // ── Dedup: 'message' + 'message_create' both deliver incoming messages.
+    //    Process each WhatsApp message id exactly once.
+    const msgKey = msg.id?.id;
+    if (!msgKey || _processed.has(msgKey)) return;
+    _processed.add(msgKey);
+    if (_processed.size > _PROCESSED_CAP)
+        _processed.delete(_processed.values().next().value);
+
     // ── Resolve chat object (needed for preFilter & sender name) ─────────
     let chat;
     try {
@@ -374,10 +397,20 @@ const _handleMessage = async msg => {
     // ── Adjust message_type for mixed (caption + media) ──────────────────
     if (mediaSavedPath && rawText.trim()) params.message_type = 'MIXED';
 
-    // Skip entirely empty messages (no text, no media, no quoted context)
+    // ── Empty-content guard ────────────────────────────────────────────────
+    // Media messages whose binary could NOT be downloaded (CDN unreachable,
+    // decrypt failure) are still forwarded with a bypass_reason so the backend
+    // stores them (BYPASSED → PENDING_REVIEW) and they appear in the Admin
+    // Queue — never silently dropped. Truly empty text messages are skipped.
     if (!params.text.trim() && !params.media_saved_path && !quotedText && !eventHint) {
-        console.log('   ⚠️  Nothing to classify — skipping');
-        return;
+        if (msg.hasMedia) {
+            params.bypass_reason =
+                `Media download failed (${params.message_type}) — CDN unreachable; review in WhatsApp`;
+            console.log('   ⚠️  Media not retrieved — forwarding to Admin Queue');
+        } else {
+            console.log('   ⚠️  Nothing to classify — skipping');
+            return;
+        }
     }
 
     console.log(`   → FastAPI  type=${params.message_type}  binary=${mediaSavedPath ? 'yes' : 'no'}`);

@@ -4,14 +4,16 @@ uvicorn==0.31.0
 pydantic==2.9.2
 
 # ── Image Processing & OCR ────────────────────────────────
-pytesseract==0.3.13
+# pytesseract removed — replaced by RapidOCR
 Pillow==10.4.0
+rapidocr-onnxruntime==1.4.4
+pymupdf
 
-# ── ML Inference ──────────────────────────────────────────
-torch
-transformers
+# ── ML Inference (CPU-only — no torch, no GPU) ────────────
+fastembed==0.4.1
 scikit-learn==1.5.2
 numpy==1.26.4
+# pandas kept for any data utilities
 pandas==2.2.3
 
 # ── Database ──────────────────────────────────────────────
@@ -25,7 +27,17 @@ bcrypt==4.2.0
 PyJWT==2.9.0
 email-validator==2.2.0
 
-# ── LayoutLMv3 fine-tuning only (offline, not needed at runtime) ──
-# datasets
-# accelerate
-# evaluate
+# ── SLA sweeper scheduler ─────────────────────────────────
+apscheduler==3.11.3
+
+# ── Office document extraction ────────────────────────────
+openpyxl
+python-pptx
+python-docx
+
+# ── NOT installed in production container ─────────────────
+# torch        — LayoutLMv3 fine-tuning only (run offline, not at runtime)
+# transformers — same
+# datasets     — training only
+# accelerate   — training only
+# evaluate     — training only

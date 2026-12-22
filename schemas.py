@@ -106,10 +106,16 @@ class NoticeResponse(BaseModel):
     routing_reason:      Optional[str]
 
     status:              str
+    is_urgent:           bool = False
+    review_status:       str  = "PUBLISHED"
     is_edited:           bool
     edited_at:           Optional[datetime]
     reviewed_by:         Optional[str]
     reviewed_at:         Optional[datetime]
+
+    # SLA auto-publish verification state (present on list + detail)
+    pending_verification: Optional[bool] = None
+    verification_reason:   Optional[str]  = None
     created_at:          datetime
 
     categories: List[CategoryTagOut] = Field(default_factory=list)
@@ -209,3 +215,7 @@ class StudentStatusPatch(BaseModel):
 class RotateCodeOut(BaseModel):
     join_code:  str
     group_name: str
+
+
+class RecategorizeIn(BaseModel):
+    categories: List[str] = Field(..., min_length=1)

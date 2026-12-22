@@ -21,7 +21,7 @@ const axios    = require('axios');
 // ---------------------------------------------------------------------------
 const FASTAPI_URL  = (process.env.FASTAPI_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
 const BOT_TOKEN    = process.env.BOT_TOKEN  || '';
-const MAX_MEDIA_MB = parseInt(process.env.MAX_MEDIA_MB  || '20',  10);
+const MAX_MEDIA_MB = parseInt(process.env.MAX_MEDIA_MB  || '5',  10);
 const MAX_VIDEO_MB = parseInt(process.env.MAX_VIDEO_MB  || '10',  10);
 const MAX_AUDIO_MB = parseInt(process.env.MAX_AUDIO_MB  || '10',  10);
 const DEDUP_LIMIT  = 2000;
@@ -87,7 +87,7 @@ const _commonHeaders = BOT_TOKEN ? { 'X-Bot-Token': BOT_TOKEN } : {};
 
 const _http = axios.create({
     baseURL:   FASTAPI_URL,
-    timeout:   30_000,
+    timeout:   120_000,  // 120 s — covers ARM64 Oracle Cloud where OCR runs ~2× slower than x86
     headers:   _commonHeaders,
     httpAgent:  new (require('http').Agent)({ keepAlive: true }),
     httpsAgent: new (require('https').Agent)({ keepAlive: true }),

@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 # Relative imports — this module lives inside backend/app/
 from .config import settings
 from .crud import (
-    admin_review_notice, edit_notice, get_admin_notices, get_admin_queue,
+    admin_review_notice, delete_notice, edit_notice, get_admin_notices, get_admin_queue,
     get_analytics, get_categories_summary, get_notice_by_id, get_notices,
     insert_notice, load_category_cache, mark_all_read, revoke_notice,
     search_notices, toggle_bookmark, upsert_read_state,
@@ -486,6 +486,38 @@ def api_admin_review(notice_id: int, body: ReviewRequest):
     if not result:
         raise HTTPException(404, "Notice not found")
     return result
+
+
+@app.delete("/api/admin/notices/{notice_id}", dependencies=[Depends(_require_admin_key)])
+def api_admin_delete_notice(notice_id: int):
+    with get_db() as conn:
+        result = delete_notice(conn, notice_id)
+    if not result:
+        raise HTTPException(404, "Notice not found")
+
+    media_deleted = True
+    media_path = result.pop("media_path")
+    if media_path:
+        upload_root = os.path.realpath(settings.upload_dir_abs)
+        resolved_media = os.path.realpath(media_path)
+        try:
+            is_upload = os.path.commonpath((upload_root, resolved_media)) == upload_root
+        except ValueError:
+            is_upload = False
+
+        if is_upload:
+            try:
+                os.remove(resolved_media)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                media_deleted = False
+                print(f"⚠️  Deleted notice {notice_id}, but could not remove media: {e}")
+        else:
+            media_deleted = False
+            print(f"⚠️  Deleted notice {notice_id}, but media path is outside uploads: {media_path}")
+
+    return {"status": "deleted", "media_deleted": media_deleted, **result}
 
 
 # ===========================================================================
